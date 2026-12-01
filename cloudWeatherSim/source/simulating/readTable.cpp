@@ -35,24 +35,24 @@ void readTable::initEnvironment(simParams p)
 	std::vector<glm::vec3> velField;
 	std::vector<float> Qv;
 
-	indices.resize(p.sizeY[0]);
-	potTempSmall.resize(p.sizeY[0]);
-	potTemp.resize(p.size[0]);
-	velField.resize(p.size[0]);
-	Qv.resize(p.size[0]);
+	indices.resize(p.data[0].sizeY);
+	potTempSmall.resize(p.data[0].sizeY);
+	potTemp.resize(p.data[0].size);
+	velField.resize(p.data[0].size);
+	Qv.resize(p.data[0].size);
 
 	std::vector<float> groundTemp;
 	std::vector<float>  groundPressure;
 	std::vector<float>  pressures;
 	std::vector<float>  pressuresSmall;
 
-	groundTemp.resize(p.sizeGround[0]);
-	groundPressure.resize(p.sizeGround[0]);
-	pressures.resize(p.size[0]);
-	pressuresSmall.resize(p.sizeY[0]);
+	groundTemp.resize(p.data[0].sizeGround);
+	groundPressure.resize(p.data[0].sizeGround);
+	pressures.resize(p.data[0].size);
+	pressuresSmall.resize(p.data[0].sizeY);
 
 	int j = 0;
-	for (float y = 0; y < p.sizeY[0] * p.voxelSize; y += p.voxelSize)
+	for (float y = 0; y < p.data[0].sizeY * p.data[0].voxelSize; y += p.data[0].voxelSize)
 	{
 		const float H0 = skewTData.data.altitude[0];
 		int i = getIndexAtHeight(y + H0);
@@ -64,22 +64,22 @@ void readTable::initEnvironment(simParams p)
 		j++;
 	}
 
-	MForms::getPotentialTempArray(potTempSmall.data(), skewTData.data.pressure[0], pressuresSmall.data(), potTempSmall.data(), p.sizeY[0]);
+	MForms::getPotentialTempArray(potTempSmall.data(), skewTData.data.pressure[0], pressuresSmall.data(), potTempSmall.data(), p.data[0].sizeY);
 	//Duplicate across x and z direction
-	for (int z = 0; z < p.sizeZ[0]; z++)
+	for (int z = 0; z < p.data[0].sizeZ; z++)
 	{
-		for (int i = 0; i < p.sizeY[0]; i++)
+		for (int i = 0; i < p.data[0].sizeY; i++)
 		{
-			for (int x = 0; x < p.sizeX[0]; x++)
+			for (int x = 0; x < p.data[0].sizeX; x++)
 			{
-				const int idx = getIdx(p, x, i, z);
+				const int idx = getIdx(p.data[0], x, i, z);
 				potTemp[idx] = static_cast<float>(potTempSmall[i] + 273.15f);
 			}
 		}
 	}
 
 	//Converting 2D into 1D: 90degrees = -1, 270 degrees = 1
-	for (int i = 0; i < p.sizeY[0]; i++)
+	for (int i = 0; i < p.data[0].sizeY; i++)
 	{
 		const float H0 = skewTData.data.altitude[0];
 		const int idx = indices[i];
@@ -92,17 +92,17 @@ void readTable::initEnvironment(simParams p)
 		float velFieldValueZ = std::cos((skewTData.data.windDir[idx] - 180.0f) * partPI) * skewTData.data.windSpeed[idx];
 		const float prevVelFieldValueZ = std::cos((skewTData.data.windDir[Pidx] - 180.0f) * partPI) * skewTData.data.windSpeed[Pidx];
 		// Now lerp
-		velFieldValueX = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.voxelSize, prevVelFieldValueX, velFieldValueX);
-		velFieldValueZ = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.voxelSize, prevVelFieldValueZ, velFieldValueZ);
+		velFieldValueX = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.data[0].voxelSize, prevVelFieldValueX, velFieldValueX);
+		velFieldValueZ = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.data[0].voxelSize, prevVelFieldValueZ, velFieldValueZ);
 
-		const float psValue = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.voxelSize, pressuresSmall[Pi], pressuresSmall[i]);
-		const float QvValue = MForms::ws(lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.voxelSize, 
+		const float psValue = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.data[0].voxelSize, pressuresSmall[Pi], pressuresSmall[i]);
+		const float QvValue = MForms::ws(lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.data[0].voxelSize,
 			skewTData.data.dewPoint[Pidx], skewTData.data.dewPoint[idx]), psValue);
-		for (int z = 0; z < p.sizeZ[0]; z++)
+		for (int z = 0; z < p.data[0].sizeZ; z++)
 		{
-			for (int x = 0; x < p.sizeX[0]; x++)
+			for (int x = 0; x < p.data[0].sizeX; x++)
 			{
-				const int idxFull = getIdx(p, x, i, z);
+				const int idxFull = getIdx(p.data[0], x, i, z);
 				velField[idxFull] = { velFieldValueX, 0, velFieldValueZ };
 				Qv[idxFull] = QvValue;
 				pressures[idxFull] = psValue;
@@ -111,27 +111,27 @@ void readTable::initEnvironment(simParams p)
 	}
 
 	//Convert velfield into MAC-grid - TODO: could be done in loop above if loop was counting down.
-	for (int z = 0; z < p.sizeZ[0]; z++)
+	for (int z = 0; z < p.data[0].sizeZ; z++)
 	{
-		for (int y = 0; y < p.sizeY[0]; y++)
+		for (int y = 0; y < p.data[0].sizeY; y++)
 		{
-			for (int x = 0; x < p.sizeX[0]; x++)
+			for (int x = 0; x < p.data[0].sizeX; x++)
 			{
-				const int Nx = x + 1 >= p.sizeX[0] ? x : x + 1;
-				const int Ny = y + 1 >= p.sizeY[0] ? y : y + 1;
-				const int Nz = z + 1 >= p.sizeZ[0] ? z : z + 1;
-				const int idx = getIdx(p, x, y, z);
+				const int Nx = x + 1 >= p.data[0].sizeX ? x : x + 1;
+				const int Ny = y + 1 >= p.data[0].sizeY ? y : y + 1;
+				const int Nz = z + 1 >= p.data[0].sizeZ ? z : z + 1;
+				const int idx = getIdx(p.data[0], x, y, z);
 
 
-				velField[idx] = { (velField[idx].x + velField[getIdx(p, Nx, y, z)].x) / 2.0f,
-					(velField[idx].y + velField[getIdx(p, x, Ny, z)].y) / 2.0f,
-					(velField[idx].z + velField[getIdx(p, x, y, Nz)].z) / 2.0f };
+				velField[idx] = { (velField[idx].x + velField[getIdx(p.data[0], Nx, y, z)].x) / 2.0f,
+					(velField[idx].y + velField[getIdx(p.data[0], x, Ny, z)].y) / 2.0f,
+					(velField[idx].z + velField[getIdx(p.data[0], x, y, Nz)].z) / 2.0f };
 			}
 		}
 	}
 
 
-	for (int i = 0; i < p.sizeGround[0]; i++)
+	for (int i = 0; i < p.data[0].sizeGround; i++)
 	{
 		groundTemp[i] = skewTData.data.temperature[0] + 273.15f;
 		groundPressure[i] = skewTData.data.pressure[0];

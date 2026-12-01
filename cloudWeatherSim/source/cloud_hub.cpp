@@ -29,7 +29,7 @@ cloudHub::cloudHub()
     // We may already create input context
     m_inputObj = new newInput;
     m_cloudCameraObj = new cameraControl();
-    m_params = new simParams(simParams::create(64.0f, 64, 64, 64));
+    m_params = new simParams(simParams::create(64.0f, 32, 64, 64));
 }
 
 void cloudHub::initialize(bool customImGuiStyle)
@@ -88,6 +88,11 @@ void cloudHub::copySimulateDataToRenderData()
         // Get from the simulation thread and copy into the render
         m_cloudRenderObj->cudaRendererObj().setDataEnvironmentEvent(m_simulationHubObj->Environment().getSimulationData(), true, eventSim, eventRender);
     }
+}
+
+void cloudHub::setParams(simParams* params)
+{
+    std::memcpy(m_params, params, sizeof(simParams));
 }
 
 void cloudHub::resize(int x, int y, int z, float voxelSize, resizeFlag flag)

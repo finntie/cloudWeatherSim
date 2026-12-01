@@ -1090,7 +1090,7 @@ __device__ float FPGRFR(const float tempAirK, const float tempGroundC, const flo
 }
 
 
-__global__ void calculateEnvMicroPhysicsGPU(simParams p, float* _Qv, float* _Qw, float* _Qc, float* _Qr, float* _Qs, float* _Qi,
+__global__ void calculateEnvMicroPhysicsGPU(simParams::gridData p, float* _Qv, float* _Qw, float* _Qc, float* _Qr, float* _Qs, float* _Qi,
     const float dt, const float speed, const float* _temp, const float* _densAir, const float* _pressure, const int* _groundHeight, const float* _groundpressure,
     float* condens, float* depos, float* freeze, 
     const bool graphActive, const int3 minSelectPos, const int3 maxSelectPos, microPhysicsParams& microPhysicsResult)
@@ -1107,16 +1107,16 @@ __global__ void calculateEnvMicroPhysicsGPU(simParams p, float* _Qv, float* _Qw,
     int idxsData = threadIdx.x + threadIdx.y * blockDim.x;
 
     bool valid = true;
-    if (x >= p.sizeX[0] || y >= p.sizeY[0] || z >= p.sizeZ[0]) // Avoid outside access
+    if (x >= p.sizeX || y >= p.sizeY || z >= p.sizeZ) // Avoid outside access
     {
         x = 0; y = 0; idx = 0; // Set every index to 0
         valid = false;
     }
 
-    for (; z < fminf(p.sizeZ[0], ceilf(float(blockIdx.z + 1) * invBlockSpreadDepth)); z++)
+    for (; z < fminf(p.sizeZ, ceilf(float(blockIdx.z + 1) * invBlockSpreadDepth)); z++)
     {
         idx = getIdx(p, x, y, z);
-        const int idxG = x + z * p.sizeX[0];
+        const int idxG = x + z * p.sizeX;
 
         if (graphActive)
         {
@@ -1484,18 +1484,18 @@ __global__ void calculateEnvMicroPhysicsGPU(simParams p, float* _Qv, float* _Qw,
     }
 }
 
-__global__ void calculateGroundMicroPhysicsGPU(simParams p, float* _Qrs, float* _Qv, float* _Qgr, float* _Qgs, float* _Qgi,
+__global__ void calculateGroundMicroPhysicsGPU(simParams::gridData p, float* _Qrs, float* _Qv, float* _Qgr, float* _Qgs, float* _Qgi,
     const float dt, const float speed, float* _tempGround, const float* _tempAir, const float* _densAir, const float* _pressure, const float* groundPressure,
     float* _time, const float irradiance, const float* _windSpeedX, const float* _cloudCover,
     const int* _groundHeight)
 {
     const int x = threadIdx.x;
     const int z = blockIdx.x;
-    const int idxG = x + z * p.sizeX[0];
+    const int idxG = x + z * p.sizeX;
     const int y = _groundHeight[idxG]; //Y to use index on environment variables
     const int idx = getIdx(p, x, y + 1, z);
 
-    if (x >= p.sizeX[0] || y >= p.sizeY[0] || z >= p.sizeZ[0]) return; // Able to return due to no syncing
+    if (x >= p.sizeX || y >= p.sizeY || z >= p.sizeZ) return; // Able to return due to no syncing
 
     float PGREVP{ 0.0f }; // Evaporation of (rain)water.
     //float PSDEP{ 0.0f }; // TODO: Depositional growth of snow 
@@ -1609,17 +1609,17 @@ __global__ void calculateGroundMicroPhysicsGPU(simParams p, float* _Qrs, float* 
 }
 
 
-__global__ void calculatePrecipHittingGroundMicroPhysicsGPU(simParams p, float* _Qv, float* _Qr, float* _Qs, float* _Qi, float* _Qgr, float* _Qgs, float* _Qgi,
+__global__ void calculatePrecipHittingGroundMicroPhysicsGPU(simParams::gridData p, float* _Qv, float* _Qr, float* _Qs, float* _Qi, float* _Qgr, float* _Qgs, float* _Qgi,
     const float dt, const float speed, float* _tempGround, const float* _tempAir, const float* _densAir, const float* _pressure, const float* groundPressure,
     const float* _windSpeedX, const int* _groundHeight)
 {
     const int x = threadIdx.x;
     const int z = blockIdx.x;
-    const int idxG = x + z * p.sizeX[0];
+    const int idxG = x + z * p.sizeX;
     const int y = _groundHeight[idxG]; //Y to use index on environment variables
     const int idx = getIdx(p, x, y + 1, z);
 
-    if (x >= p.sizeX[0] || y >= p.sizeY[0] || z >= p.sizeZ[0]) return; // Able to return due to no syncing
+    if (x >= p.sizeX || y >= p.sizeY || z >= p.sizeZ) return; // Able to return due to no syncing
 
     float PGRFR{ 0.0f }; // Freezing rain hitting the ground forming ice
 

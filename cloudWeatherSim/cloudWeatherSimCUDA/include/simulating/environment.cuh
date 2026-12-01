@@ -116,6 +116,12 @@ public:
 
 private:
 
+	template<typename Kernel, typename... Args>
+	void testKernelLauncher(Kernel kernel, unsigned int sharedBytes, Args...);
+
+	template<typename Kernel, typename... Args>
+	void testKernelLauncherType1(Kernel kernel, unsigned int sharedBytes, Args...);
+
 	// Double buffer setup for the grid
 	gridDataSkyGPU m_envGrid{};
 
@@ -207,4 +213,5 @@ private:
 	// Debug arrays, point to any array already existing
     float* m_debugArray0 = nullptr, *m_debugArray1 = nullptr, *m_debugArray2 = nullptr;
 };
+
 

@@ -54,14 +54,14 @@ void simulationHub::updateSimulation(float dt)
     {
         switch (*m_gameState)
         {
-            case gameStates::SKEWT_CREATOR:
-
-                m_skewTMakerObj->update(dt);
-
-                break;
             case gameStates::GRID_SETUP:
 
                 m_setupMenuObj->update();
+
+                break;
+            case gameStates::SKEWT_CREATOR:
+
+                m_skewTMakerObj->update(dt);
 
                 break;
             case gameStates::SIMULATION:
@@ -118,9 +118,8 @@ void simulationHub::simulationMenuPanel(gameStates& currentState, const bool , b
             ImGui::SetCursorPos(ImVec2(centerOfScreen.x - 175, centerOfScreen.y - 250));
             if (ImGui::Button("Create Skew-T", ImVec2(350, 100)))
             {
-                m_skewTMakerObj->init();
                 setInitState = true;
-                currentState = gameStates::SKEWT_CREATOR;
+                currentState = gameStates::GRID_SETUP;
             }
             ImGui::SetCursorPos(ImVec2(centerOfScreen.x - 175, centerOfScreen.y - 75));
             if (ImGui::Button("Load Observed Skew-T", ImVec2(350, 100)))
@@ -146,9 +145,8 @@ void simulationHub::simulationMenuPanel(gameStates& currentState, const bool , b
             // Make player choose from year, month and day
             if (chooseObservedSounding(false))
             {
-                m_skewTMakerObj->init();
                 setInitState = true;
-                currentState = gameStates::SKEWT_CREATOR;
+                currentState = gameStates::GRID_SETUP;
             }
 
             ImGui::SetCursorPos(returnButLoc);
@@ -164,8 +162,12 @@ void simulationHub::simulationMenuPanel(gameStates& currentState, const bool , b
             
             break;
 
+
+
+
             break;
 
+        case gameStates::GRID_SETUP:
         case gameStates::SKEWT_CREATOR:
         case gameStates::SIMULATION:
 
@@ -182,19 +184,22 @@ void simulationHub::simulationPanel(gameStates& currentState, const bool initSta
 {
     switch (currentState)
     {
-        case gameStates::SKEWT_CREATOR:
-            if (m_skewTMakerObj->skewTMakerPanel(m_params))
-            {
-                setInitState = true;
-                currentState = gameStates::GRID_SETUP;
-            }
-            break;
-
         case gameStates::GRID_SETUP:
 
             if (initState) m_setupMenuObj->initialize();
 
             if (m_setupMenuObj->setupPanel())
+            {
+                // Set new params
+                CloudHub.setParams(m_setupMenuObj->getParam());
+                m_skewTMakerObj->init();
+                setInitState = true;
+                currentState = gameStates::SKEWT_CREATOR;
+            }
+            break;
+
+        case gameStates::SKEWT_CREATOR:
+            if (m_skewTMakerObj->skewTMakerPanel(m_params))
             {
                 m_simulationEditObj->init();
                 setInitState = true;

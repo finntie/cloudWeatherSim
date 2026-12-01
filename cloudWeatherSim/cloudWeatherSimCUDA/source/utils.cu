@@ -20,10 +20,10 @@ __host__ void getGridBlockDims(simParams p, dim3& _gridDim, dim3& _blockDim)
     //  Set block dimensions to be square root of the max threads available. Making use of as much threads as possible
     const unsigned int threadsBlock = uint32_t(floor(sqrt(totalThreadsPerBlock)));
     // If one side is smaller than 1 block, we still want to use as many threads as possible per block
-    if (totalThreadsPerBlock > unsigned(p.sizeX[0]))
+    if (totalThreadsPerBlock > unsigned(p.data[0].sizeX))
     {
-        _blockDim.x = p.sizeX[0];
-        _blockDim.y = std::min(uint32_t(p.sizeY[0]), uint32_t(double(totalThreadsPerBlock) / double(_blockDim.x)));
+        _blockDim.x = p.data[0].sizeX;
+        _blockDim.y = std::min(uint32_t(p.data[0].sizeY), uint32_t(double(totalThreadsPerBlock) / double(_blockDim.x)));
     }
     // else if (threadsBlock > GRIDSIZESKYY)
     //{
@@ -33,13 +33,13 @@ __host__ void getGridBlockDims(simParams p, dim3& _gridDim, dim3& _blockDim)
     else
     {
         // TODO: Just put all to x axis instead?
-        _blockDim.x = std::min(uint32_t(p.sizeX[0]), threadsBlock);
-        _blockDim.y = std::min(uint32_t(p.sizeY[0]), threadsBlock);
+        _blockDim.x = std::min(uint32_t(p.data[0].sizeX), threadsBlock);
+        _blockDim.y = std::min(uint32_t(p.data[0].sizeY), threadsBlock);
     }
 
     // Amount of blocks on the x and y axis is determined by how big our grid is
-    _gridDim.x = unsigned(ceil(double(p.sizeX[0]) / double(_blockDim.x)));
-    _gridDim.y = unsigned(ceil(double(p.sizeY[0]) / double(_blockDim.y)));
+    _gridDim.x = unsigned(ceil(double(p.data[0].sizeX) / double(_blockDim.x)));
+    _gridDim.y = unsigned(ceil(double(p.data[0].sizeY) / double(_blockDim.y)));
     // Error Check
     if (_gridDim.x * _gridDim.y >= totalBlocksPerGrid)
     {
@@ -50,22 +50,22 @@ __host__ void getGridBlockDims(simParams p, dim3& _gridDim, dim3& _blockDim)
     }
     // Depth is determined by how many blocks we have in total and use per z slice.
     _gridDim.z =
-        unsigned(std::min(double(p.sizeZ[0]), floor(double(totalBlocksPerGrid) / double(_gridDim.x * _gridDim.y))));
+        unsigned(std::min(double(p.data[0].sizeZ), floor(double(totalBlocksPerGrid) / double(_gridDim.x * _gridDim.y))));
 }
 
 __host__ void getGridBlockDimsMultRes(simParams& p, dim3& _gridDim, dim3& _blockDim)
 {
     // Reset current ones
-    _gridDim = dim3(1, 1, 1);
+    _gridDim = dim3(0, 0, 0);
     _blockDim = dim3(1, 1, 1);
 
     // Set default block size
-    _blockDim = dim3(16, 16, 1);
+    _blockDim = dim3(128, 2, 1);
 
     // Set block and grid dimension based on GPU specs.
     hipDeviceProp_t prop;
     hipGetDeviceProperties(&prop, 0);
-    unsigned int totalThreadsPerBlock = prop.maxThreadsPerBlock / 4;  // Use smaller threads so we have more leeway
+    unsigned int totalThreadsPerBlock = prop.maxThreadsPerBlock / 2;  // Use smaller threads so we have more leeway
     unsigned int totalBlocksPerGrid = prop.maxBlocksPerMultiProcessor * prop.multiProcessorCount;
 
     // Divide total available by 2 to have some leeway
@@ -77,21 +77,46 @@ __host__ void getGridBlockDimsMultRes(simParams& p, dim3& _gridDim, dim3& _block
 
     // Sum up blocks needed for every grid resolution.
     int blocksNeeded = 0;
+    int totalCells = 0;
     for (int i = 0; i < p.grids; i++)
     {
         // Z is not included in block size, reduce with resolution decrease to not count the relexation zone.
-        int blocksX = int(std::ceil(float(p.sizeX[i] - (p.resDecrease[i] * 2)) / float(_blockDim.x)));
-        int blocksY = int(std::ceil(float(p.sizeY[i] - (p.resDecrease[i] * 2)) / float(_blockDim.y)));
-        int blocksZ = p.sizeZ[i];
+        const int ghostCells = i == 0 ? 0 : p.data[i].resDecrease * 2;
+        const int blockSizeX = p.data[i].sizeX - ghostCells;
+        int blocksX = int(std::ceil(float(blockSizeX) / float(_blockDim.x)));
+
+        // If extra resources over on x axis, put them on the y axis
+        float blocksOver = float(totalThreadsPerBlock) / float(blocksX * blockSizeX);
+        _blockDim.y = std::max(int(_blockDim.y), int(std::floor(blocksOver)));
+
+        int blocksY = int(std::ceil(float(p.data[i].sizeY) / float(_blockDim.y)));
+        int blocksZ = (p.data[i].sizeZ - ghostCells) / 2;
         _gridDim.x += blocksX;
         _gridDim.y += blocksY;
         _gridDim.z += blocksZ;
         blocksNeeded += blocksX * blocksY * blocksZ;
 
-        p.gridDimX[i] = blocksX;
-        p.gridDimY[i] = blocksY;
-        p.gridDimZ[i] = blocksZ;
+        p.data[i].gridDimX = blocksX;
+        p.data[i].gridDimY = blocksY;
+        p.data[i].gridDimZ = blocksZ;
+        p.data[i].blockDimX = blockSizeX;
+        p.data[i].blockDimY = _blockDim.y;
+        p.data[i].blockDimZ = _blockDim.z;
+
+        totalCells += p.data[i].size;
+        if (i != 0)
+        {
+            // Remove current grid size (divided by resolution decrease) from parent grid, remove 1 from Z and X to account for overlapping parent with ghost cells.
+            int resdec = p.data[i].resDecrease;
+            totalCells -= (p.data[i].sizeX - resdec) * p.data[i].sizeY * (p.data[i].sizeZ - resdec) / resdec;
+        }
+
+        // TODO: remove later when everything is hooked up:
+        _blockDim.x = blockSizeX;
+
+        p.data[i].invBlockSpreadDepth = 1.0f / (float(blocksZ) / float(p.data[i].sizeZ - ghostCells));
     }
+
 
     // If we have more than enough threads, lets not worry about dividing them evenly
     if (blocksNeeded >= totalBlocksPerGrid) 

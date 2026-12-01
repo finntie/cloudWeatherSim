@@ -61,7 +61,7 @@ __global__ void divideValues(int3 size, float* array1, const float* array2, cons
     }
 }
 
-__global__ void divideValuesFull(int3 size, float* array1, const float* array2)
+__global__ void divideValuesFull(simParams::gridData , int3 size, float* array1, const float* array2)
 {
     int x = threadIdx.x + blockDim.x * blockIdx.x;
     int y = threadIdx.y + blockDim.y * blockIdx.y;

@@ -16,6 +16,8 @@ public:
 	// Returns true if grid is confirmed
 	bool setupPanel();
 
+	simParams* getParam() { return &m_params; }
+
 private:
 
 	bool gridCreationPanel();

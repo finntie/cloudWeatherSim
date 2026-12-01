@@ -13,7 +13,8 @@
 void setupMenu::initialize()
 {
 	// Set camera pos and rotation
-	//...
+	CloudHub.CameraObj().setCamPos(glm::vec3(0, 100, 0));
+	CloudHub.CameraObj().setCamRot(glm::angleAxis(glm::radians(89.99f), glm::vec3(-1, 0, 0)));
 
 	// Start with 1 grid
 	m_params = simParams::create(64.0f, 64, 64, 64);
@@ -39,8 +40,8 @@ bool setupMenu::gridCreationPanel()
 	{
 		// First needing to do some checks. 
 		// Resolution check
-		float vSize = m_params.voxelSize;
-		for (int i = 1; i < m_params.grids; i++) vSize /= m_params.resDecrease[i];
+		float vSize = m_params.data[0].voxelSize;
+		for (int i = 1; i < m_params.grids; i++) vSize /= m_params.data[i].resDecrease;
 		if (vSize < 1.0f)
 		{
 			canConfirm = false;
@@ -57,13 +58,16 @@ bool setupMenu::gridCreationPanel()
 	if (ImGui::Button("Confirm Grid"))
 	{
 		ImGui::EndDisabled();
+
+		// Do last checks
+		m_params.recalcSize();
 		return true;
 	}
 	ImGui::EndDisabled();
 
 	ImGui::Dummy(ImVec2(32, 32));
 
-	ImGui::DragFloat("Main Resolution", &m_params.voxelSize, 1.0f, 1.0f, 1024.0f, "%.1f", ImGuiSliderFlags_ClampOnInput);
+	ImGui::DragFloat("Main Resolution", &m_params.data[0].voxelSize, 1.0f, 1.0f, 1024.0f, "%.1f", ImGuiSliderFlags_ClampOnInput);
 
 	// Check if possible to add new grid (we start with 1 always)
 	if (m_params.grids < MAXGRIDRESOLUTIONS && m_params.grids > 0)
@@ -71,17 +75,17 @@ bool setupMenu::gridCreationPanel()
 		int resDec = 2, sizeX = 32, sizeZ = 32, offsetX = 1, offsetZ = 1;
 		bool valid = true;
 		{
-			int parentRegion = m_params.grids == 1 ? 2 : 2 * m_params.resDecrease[m_params.grids - 1] + 2; // For main grid only 2 else, All parent ghost cells plus 2 extra cells
-			sizeX = std::min(sizeX, (m_params.sizeX[m_params.grids - 1] - parentRegion) * resDec);
-			sizeZ = std::min(sizeZ, (m_params.sizeZ[m_params.grids - 1] - parentRegion) * resDec);
+			int parentRegion = m_params.grids == 1 ? 2 : 2 * m_params.data[m_params.grids - 1].resDecrease + 2; // For main grid only 2 else, All parent ghost cells plus 2 extra cells
+			sizeX = std::min(sizeX, (m_params.data[m_params.grids - 1].sizeX - parentRegion) * resDec);
+			sizeZ = std::min(sizeZ, (m_params.data[m_params.grids - 1].sizeZ - parentRegion) * resDec);
 		}
 		// Make sure it is dividible
 		sizeX -= sizeX % resDec;
 		sizeZ -= sizeZ % resDec;
 		
 		// Resolution check
-		float vSize = m_params.voxelSize;
-		for (int i = 1; i < m_params.grids; i++) vSize /= m_params.resDecrease[i];
+		float vSize = m_params.data[0].voxelSize;
+		for (int i = 1; i < m_params.grids; i++) vSize /= m_params.data[i].resDecrease;
 		vSize /= resDec;
 
 		// Size has to support 'resDec' on both sides for the ghost cells, plus at least 'resDec' as inner cells
@@ -104,8 +108,8 @@ bool setupMenu::gridCreationPanel()
 		if (valid)
 		{
 			// Divide the total space we have by 2, which becomes our offset
-			offsetX = (m_params.sizeX[m_params.grids - 1] - sizeX / resDec) / 2;
-			offsetZ = (m_params.sizeZ[m_params.grids - 1] - sizeZ / resDec) / 2;
+			offsetX = (m_params.data[m_params.grids - 1].sizeX - sizeX / resDec) / 2;
+			offsetZ = (m_params.data[m_params.grids - 1].sizeZ - sizeZ / resDec) / 2;
 		}
 		ImGui::BeginDisabled(!valid);
 		if (ImGui::Button("Add Grid"))
@@ -128,68 +132,68 @@ bool setupMenu::gridCreationPanel()
 		int maxSizeX = 1024;
 		int maxSizeZ = 1024;
 		int minSize = getMinimumSize(i);
-		//if (i != 0) minSize = m_params.resDecrease[i] * 2 + m_params.resDecrease[i] * 2; // Ghost cells on both sides plus at least 2 in the middle
+		//if (i != 0) minSize = m_params.data[i].resDecrease * 2 + m_params.data[i].resDecrease * 2; // Ghost cells on both sides plus at least 2 in the middle
 		//if (m_params.grids > i + 1) minSize += 2; // Add minimum size of child to main grid
-		//int tooLittle = minSize % m_params.resDecrease[i]; // Check if we come short to correctly apply offset
-		//if (tooLittle != 0) minSize += m_params.resDecrease[i] - tooLittle; // Make sure it has correct offset
+		//int tooLittle = minSize % m_params.data[i].resDecrease; // Check if we come short to correctly apply offset
+		//if (tooLittle != 0) minSize += m_params.data[i].resDecrease - tooLittle; // Make sure it has correct offset
 		// If at i == 0, we just need 1 grid space, but further inside, we need room for ghost cells and one extra space 
-		int sizeDifferenceChild = i <= 1 ? 2 : (m_params.resDecrease[i - 1] + 1) * 2;
+		int sizeDifferenceChild = i <= 1 ? 2 : (m_params.data[i - 1].resDecrease + 1) * 2;
 
 		// x
-		if (i != 0) maxSizeX = (m_params.sizeX[i - 1] - sizeDifferenceChild) * m_params.resDecrease[i];
+		if (i != 0) maxSizeX = (m_params.data[i - 1].sizeX - sizeDifferenceChild) * m_params.data[i].resDecrease;
 		snprintf(b, sizeof(b), "Size X ##%i", i);
-		if (showImGui) ImGui::SliderInt(b, &m_params.sizeX[i], minSize, maxSizeX, "%d", ImGuiSliderFlags_ClampOnInput);
-		m_params.sizeX[i] -= m_params.sizeX[i] % m_params.resDecrease[i];
-		m_params.sizeX[i] = std::max(m_params.sizeX[i], minSize);
+		if (showImGui) ImGui::SliderInt(b, &m_params.data[i].sizeX, minSize, maxSizeX, "%d", ImGuiSliderFlags_ClampOnInput);
+		m_params.data[i].sizeX -= m_params.data[i].sizeX % m_params.data[i].resDecrease;
+		m_params.data[i].sizeX = std::max(m_params.data[i].sizeX, minSize);
 
 		// y
 		if (i == 0)
 		{
 			snprintf(b, sizeof(b), "Size Y ##%i", i);
-			if (showImGui) ImGui::SliderInt(b, &m_params.sizeY[i], 1, 1024, "%d", ImGuiSliderFlags_ClampOnInput);
+			if (showImGui) ImGui::SliderInt(b, &m_params.data[i].sizeY, 1, 1024, "%d", ImGuiSliderFlags_ClampOnInput);
 		}
 
 		// z
-		if (i != 0) maxSizeZ = (m_params.sizeZ[i - 1] - sizeDifferenceChild) * m_params.resDecrease[i];
+		if (i != 0) maxSizeZ = (m_params.data[i - 1].sizeZ - sizeDifferenceChild) * m_params.data[i].resDecrease;
 		snprintf(b, sizeof(b), "Size Z ##%i", i);
-		if (showImGui) ImGui::SliderInt(b, &m_params.sizeZ[i], minSize, maxSizeZ, "%d", ImGuiSliderFlags_ClampOnInput);
-		m_params.sizeZ[i] -= m_params.sizeZ[i] % m_params.resDecrease[i];
-		m_params.sizeZ[i] = std::max(m_params.sizeZ[i], minSize);
+		if (showImGui) ImGui::SliderInt(b, &m_params.data[i].sizeZ, minSize, maxSizeZ, "%d", ImGuiSliderFlags_ClampOnInput);
+		m_params.data[i].sizeZ -= m_params.data[i].sizeZ % m_params.data[i].resDecrease;
+		m_params.data[i].sizeZ = std::max(m_params.data[i].sizeZ, minSize);
 
 		if (i != 0)
 		{
 			int maxResDecrease = 8;
-			float vSize = m_params.voxelSize;
+			float vSize = m_params.data[0].voxelSize;
 			// Apply all division except this one and check at which value voxelsize would go below 1
-			for (int j = 1; j < m_params.grids; j++) if (i != j) vSize /= m_params.resDecrease[j];
+			for (int j = 1; j < m_params.grids; j++) if (i != j) vSize /= m_params.data[j].resDecrease;
 			maxResDecrease = std::min(8, std::max(2, int(std::floor(vSize))));
 
 			snprintf(b, sizeof(b), "Resolution Increase ##%i", i);
-			if (showImGui) ImGui::SliderInt(b, &m_params.resDecrease[i], 2, maxResDecrease, "%d", ImGuiSliderFlags_ClampOnInput);
+			if (showImGui) ImGui::SliderInt(b, &m_params.data[i].resDecrease, 2, maxResDecrease, "%d", ImGuiSliderFlags_ClampOnInput);
 
 			// Calculate new size per voxel
-			float curVoxelSize = m_params.voxelSize;
-			for (int j = 1; j <= i; j++) curVoxelSize /= m_params.resDecrease[j];
+			float curVoxelSize = m_params.data[0].voxelSize;
+			for (int j = 1; j <= i; j++) curVoxelSize /= m_params.data[j].resDecrease;
 			snprintf(b, sizeof(b), "Size per voxel will be: %f", curVoxelSize);
 			if (showImGui) ImGui::Text(b);
 
 
 			// Offset
 			// If at i == 1, we just need 1 grid space, but further inside, we need room for ghost cells and one extra space 
-			int offsetDifferenceChild = i == 1 ? 1 : m_params.resDecrease[i - 1] + 1;
+			int offsetDifferenceChild = i == 1 ? 1 : m_params.data[i - 1].resDecrease + 1;
 			int minOffset = offsetDifferenceChild;
-			int maxOffsetX = m_params.sizeX[i - 1] - (m_params.sizeX[i] / m_params.resDecrease[i]) - offsetDifferenceChild;
-			int maxOffsetZ = m_params.sizeZ[i - 1] - (m_params.sizeZ[i] / m_params.resDecrease[i]) - offsetDifferenceChild;
+			int maxOffsetX = m_params.data[i - 1].sizeX - (m_params.data[i].sizeX / m_params.data[i].resDecrease) - offsetDifferenceChild;
+			int maxOffsetZ = m_params.data[i - 1].sizeZ - (m_params.data[i].sizeZ / m_params.data[i].resDecrease) - offsetDifferenceChild;
 			// If too small, resize the grid
-			if (maxOffsetX < minOffset) m_params.sizeX[i] = std::min(m_params.sizeX[i], maxSizeX), maxOffsetX = minOffset;
-			if (maxOffsetZ < minOffset) m_params.sizeZ[i] = std::min(m_params.sizeZ[i], maxSizeZ), maxOffsetZ = minOffset;
+			if (maxOffsetX < minOffset) m_params.data[i].sizeX = std::min(m_params.data[i].sizeX, maxSizeX), maxOffsetX = minOffset;
+			if (maxOffsetZ < minOffset) m_params.data[i].sizeZ = std::min(m_params.data[i].sizeZ, maxSizeZ), maxOffsetZ = minOffset;
 			snprintf(b, sizeof(b), "Offset X ##%i", i);
-			if (showImGui) ImGui::SliderInt(b, &m_params.offsetX[i], minOffset, maxOffsetX, "%d", ImGuiSliderFlags_ClampOnInput);
+			if (showImGui) ImGui::SliderInt(b, &m_params.data[i].offsetX, minOffset, maxOffsetX, "%d", ImGuiSliderFlags_ClampOnInput);
 			snprintf(b, sizeof(b), "Offset Z ##%i", i);
-			if (showImGui) ImGui::SliderInt(b, &m_params.offsetZ[i], minOffset, maxOffsetZ, "%d", ImGuiSliderFlags_ClampOnInput);
+			if (showImGui) ImGui::SliderInt(b, &m_params.data[i].offsetZ, minOffset, maxOffsetZ, "%d", ImGuiSliderFlags_ClampOnInput);
 			// Clamp values
-			m_params.offsetX[i] = std::max(minOffset, std::min(m_params.offsetX[i], maxOffsetX));
-			m_params.offsetZ[i] = std::max(minOffset, std::min(m_params.offsetZ[i], maxOffsetZ));
+			m_params.data[i].offsetX = std::max(minOffset, std::min(m_params.data[i].offsetX, maxOffsetX));
+			m_params.data[i].offsetZ = std::max(minOffset, std::min(m_params.data[i].offsetZ, maxOffsetZ));
 
 
 			if (showImGui && ImGui::Button("Remove Grid"))
@@ -197,17 +201,17 @@ bool setupMenu::gridCreationPanel()
 				// Move data over by 1
 				for (int j = i; j < m_params.grids; j++)
 				{
-					m_params.resDecrease[j] = m_params.resDecrease[j + 1];
-					m_params.sizeX[j] = m_params.sizeX[j + 1];
-					m_params.sizeY[j] = m_params.sizeY[j + 1];
-					m_params.sizeZ[j] = m_params.sizeZ[j + 1];
-					m_params.size[j] = m_params.size[j + 1];
-					m_params.sizeGround[j] = m_params.sizeGround[j + 1];
-					m_params.offsetX[j] = m_params.offsetX[j + 1];
-					m_params.offsetZ[j] = m_params.offsetZ[j + 1];
-					m_params.gridDimX[j] = m_params.gridDimX[j + 1];
-					m_params.gridDimY[j] = m_params.gridDimY[j + 1];
-					m_params.gridDimZ[j] = m_params.gridDimZ[j + 1];
+					m_params.data[j].resDecrease = m_params.data[j + 1].resDecrease;
+					m_params.data[j].sizeX = m_params.data[j + 1].sizeX;
+					m_params.data[j].sizeY = m_params.data[j + 1].sizeY;
+					m_params.data[j].sizeZ = m_params.data[j + 1].sizeZ;
+					m_params.data[j].size = m_params.data[j + 1].size;
+					m_params.data[j].sizeGround = m_params.data[j + 1].sizeGround;
+					m_params.data[j].offsetX = m_params.data[j + 1].offsetX;
+					m_params.data[j].offsetZ = m_params.data[j + 1].offsetZ;
+					m_params.data[j].gridDimX = m_params.data[j + 1].gridDimX;
+					m_params.data[j].gridDimY = m_params.data[j + 1].gridDimY;
+					m_params.data[j].gridDimZ = m_params.data[j + 1].gridDimZ;
 					m_params.recalcSize();
 				}
 				m_params.grids--;
@@ -231,19 +235,19 @@ void setupMenu::drawGrids()
 	for (int i = 0; i < m_params.grids; i++)
 	{
 		prevResDec = resDec;
-		resDec *= m_params.resDecrease[i]; // Total resolution decrease
+		resDec *= m_params.data[i].resDecrease; // Total resolution decrease
 
-		offsetPrevX += m_params.offsetX[i] / prevResDec;
-		offsetPrevZ += m_params.offsetZ[i] / prevResDec;
+		offsetPrevX += m_params.data[i].offsetX / prevResDec;
+		offsetPrevZ += m_params.data[i].offsetZ / prevResDec;
 
-		for (float x = 0; x <= m_params.sizeX[i]; x++)
+		for (float x = 0; x <= m_params.data[i].sizeX; x++)
 		{
 			float posX = (x / resDec) + offsetPrevX;
 			float minPosZ = offsetPrevZ;
-			float maxPosZ = m_params.sizeZ[i] / resDec + offsetPrevZ;
+			float maxPosZ = m_params.data[i].sizeZ / resDec + offsetPrevZ;
 
-			bool drawFullBlue = x <= m_params.resDecrease[i] || x >= m_params.sizeX[i] - m_params.resDecrease[i];
-			float bluePart = float(m_params.resDecrease[i]) / resDec;
+			bool drawFullBlue = x <= m_params.data[i].resDecrease || x >= m_params.data[i].sizeX - m_params.data[i].resDecrease;
+			float bluePart = float(m_params.data[i].resDecrease) / resDec;
 
 			if (i == 0) drawFullBlue = false, bluePart = 0.0f;
 
@@ -261,14 +265,14 @@ void setupMenu::drawGrids()
 
 		}
 
-		for (float z = 0; z < m_params.sizeZ[i]; z++)
+		for (float z = 0; z < m_params.data[i].sizeZ; z++)
 		{
 			float posZ = (z / resDec) + offsetPrevZ;
 			float minPosX = offsetPrevX;
-			float maxPosX = m_params.sizeX[i] / resDec + offsetPrevX;
+			float maxPosX = m_params.data[i].sizeX / resDec + offsetPrevX;
 
-			bool drawFullBlue = z <= m_params.resDecrease[i] || z >= m_params.sizeZ[i] - m_params.resDecrease[i];
-			float bluePart = float(m_params.resDecrease[i]) / resDec;
+			bool drawFullBlue = z <= m_params.data[i].resDecrease || z >= m_params.data[i].sizeZ - m_params.data[i].resDecrease;
+			float bluePart = float(m_params.data[i].resDecrease) / resDec;
 
 			if (i == 0) drawFullBlue = false, bluePart = 0.0f;
 
@@ -295,27 +299,27 @@ int setupMenu::getMinimumSize(int i)
 	int minSize = 4;
 
 	// For each child with ghost cells, add at least 2 for the ghost cells and 2 for the interior.
-	if (i != 0) minSize = m_params.resDecrease[i] * 2 + m_params.resDecrease[i] * 2;
+	if (i != 0) minSize = m_params.data[i].resDecrease * 2 + m_params.data[i].resDecrease * 2;
 
 	// Loop over all child from small to big and check minimum size for each one
 	float prevChildSize = 0.0f;
 	for (int j = m_params.grids - 1; j > i; j--)
 	{
-		float childMinSize = 4 * m_params.resDecrease[j]; // Min size is ghost cells + 2 interior cells
-		int ghostCells = 2 * m_params.resDecrease[j]; // Ghost cells on both sides 
+		float childMinSize = float(4 * m_params.data[j].resDecrease); // Min size is ghost cells + 2 interior cells
+		int ghostCells = 2 * m_params.data[j].resDecrease; // Ghost cells on both sides 
 		// Min size is size of the previous child + ghost cells + 2 extra
 		// Then we need to grab the biggest one
 		childMinSize = std::max(childMinSize, ghostCells + prevChildSize + 2);
 
 		// Divide by resolution decrease to go to the parent
-		prevChildSize = std::ceil(childMinSize / m_params.resDecrease[j]);
+		prevChildSize = std::ceil(childMinSize / m_params.data[j].resDecrease);
 	}
 	minSize = int(prevChildSize);
 	minSize += minSize == 0 ? 4 : 2; // Add blank cells (if empty/no child, we set the default interior to be 4)
-	if (i != 0) minSize += 2 * m_params.resDecrease[i]; // Add ghost cells
+	if (i != 0) minSize += 2 * m_params.data[i].resDecrease; // Add ghost cells
 
-	int tooLittle = minSize % m_params.resDecrease[i]; // Check if we come short to correctly apply offset
-	if (tooLittle != 0) minSize += m_params.resDecrease[i] - tooLittle; // Make sure it has correct offset
+	int tooLittle = minSize % m_params.data[i].resDecrease; // Check if we come short to correctly apply offset
+	if (tooLittle != 0) minSize += m_params.data[i].resDecrease - tooLittle; // Make sure it has correct offset
 
 	return minSize;
 }

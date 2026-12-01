@@ -40,6 +40,8 @@ public:
 
     void copySimulateDataToRenderData();
 
+    // Copy over the contents of params
+    void setParams(simParams* params);
 
     enum resizeFlag
     {

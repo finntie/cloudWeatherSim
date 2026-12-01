@@ -230,7 +230,7 @@ __global__ void multiplyValues(int3 size, float* array1, const float* array2, co
 
 __global__ void divideValues(int3 size, float* array1, const float* array2, const int depth);
 
-__global__ void divideValuesFull(int3 size, float* array1, const float* array2);
+__global__ void divideValuesFull(simParams::gridData p, int3 size, float* array1, const float* array2);
 
 __global__ void subtractValue(int3 size, float* array, const float value, const int depth);
 
