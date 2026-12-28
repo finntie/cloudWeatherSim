@@ -99,6 +99,15 @@ inline __host__ __device__ float3 operator/(float3 a, float3 b) { return make_fl
 inline __host__ __device__ float3 operator/(float3 a, float b) { return make_float3(a.x / b, a.y / b, a.z / b); }
 inline __host__ __device__ float3 operator/(float a, float3 b) { return make_float3(a / b.x, a / b.y, a / b.z); }
 
+// And float2's
+inline __host__ __device__ float2 operator+(float2 a, float2 b) { return make_float2(a.x + b.x, a.y + b.y); }
+inline __host__ __device__ float2 operator+(float2 a, float b) { return make_float2(a.x + b, a.y + b); }
+inline __host__ __device__ float2 operator-(float2 a, float2 b) { return make_float2(a.x - b.x, a.y - b.y); }
+inline __host__ __device__ float2 operator-(float2 a, float b) { return make_float2(a.x - b, a.y - b); }
+inline __host__ __device__ float2 operator*(float2 a, float2 b) { return make_float2(a.x * b.x, a.y * b.y); }
+inline __host__ __device__ float2 operator*(float2 a, float b) { return make_float2(a.x * b, a.y * b); }
+inline __host__ __device__ float2 operator/(float2 a, float2 b) { return make_float2(a.x / b.x, a.y / b.y); }
+inline __host__ __device__ float2 operator/(float2 a, float b) { return make_float2(a.x / b, a.y / b); }
 #endif
 
 inline __host__ __device__ float2 fabs2f(float2 a) { return make_float2(fabsf(a.x), fabsf(a.y)); }
@@ -222,23 +231,27 @@ __inline__ __host__ __device__ unsigned int randomHash(unsigned int x, unsigned 
 
 // Due to them being __global__ they have to be declared in the .cu file
 
-void setConstantsCudaMath(float invBlockSpreadDepth, void* stream);
+__global__ void setToValueManual(const gridData p, float* array, const float value, const int depth, const int offset = 0, bool ghostCellOffset = false);
 
-__global__ void setToValue(int3 size, float* array, const float value, const int depth, const int offset);
+__global__ void setToValue(const gridTable p, int level, float* array, const float value, bool ground = false, bool Y = false);
 
 __global__ void multiplyValues(int3 size, float* array1, const float* array2, const int depth);
 
-__global__ void divideValues(int3 size, float* array1, const float* array2, const int depth);
+__global__ void divideValuesManual(int3 size, float* array1, const float* array2, const int depth);
 
-__global__ void divideValuesFull(simParams::gridData p, int3 size, float* array1, const float* array2);
+__global__ void divideValues(const gridTable p, int level, float* array1, const float* array2);
 
-__global__ void subtractValue(int3 size, float* array, const float value, const int depth);
+__global__ void subtractValueManual(int3 size, float* array, const float value, const int depth);
 
-__global__ void subtractArrayFull(int3 size, float* array1, const float* array2);
+__global__ void subtractArray(const gridTable p, int level, float* array1, const float* array2);
 
-__global__ void debugPrintArray(int3 size, const float* array, const int depth);
+__global__ void debugPrintArrayManual(int3 size, const float* array, const int depth);
 
-__global__ void debugPrintArray(int3 size, const int* array, const int depth);
+// Does print ghost cells
+__global__ void debugPrintArray(gridTable p, int level, const float* array, bool ground = false, bool y = true);
+__global__ void debugPrintArrayI(gridTable p, int level, const int* array, bool ground = false);
+
+__global__ void debugPrintArrayManual(int3 size, const int* array, const int depth);
 
 __inline__ __device__ unsigned int randomCuda(unsigned int seed)
 {
@@ -247,6 +260,9 @@ __inline__ __device__ unsigned int randomCuda(unsigned int seed)
     return (w >> 22u) ^ w;
 }
 
-__global__ void randomArray(int3 size, float* array, const float min, const float max, const int depth, const unsigned int seed);
+// Uses ghost cell offset automatically, if a use case pops up that should NOT use ghost cell offset, add another argument (bool)!
+__global__ void randomArrayManual(const gridData p, float* array, const float min, const float max, const int depth, const unsigned int seed, const int offset);
+
+__global__ void randomArray(const gridTable p, const int level, float* array, const float min, const float max, const unsigned int seed, const bool ground = false);
 
 #endif

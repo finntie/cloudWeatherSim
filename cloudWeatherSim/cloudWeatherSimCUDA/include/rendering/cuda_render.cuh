@@ -25,8 +25,8 @@ void fillSDF(glm::ivec3 gridSize,
              void* textureStorage,
              float* SDFClosestDist,
              int* SDFClosestTarget,
-             dim3* gridDim,
-             dim3* blockDim,
+             dim3 gridDim,
+             dim3 blockDim,
              void* stream);
 
 #ifdef GPU_COMPILER // GPU calls

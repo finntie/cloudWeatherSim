@@ -265,9 +265,6 @@ private:
 
     bool m_allResourcesRender{false};
     bool m_drawFinalResult{true};
-
-    dim3* m_gridDim{};
-    dim3* m_blockDim{};
 };
 
 

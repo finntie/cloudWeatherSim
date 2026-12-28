@@ -25,8 +25,6 @@ __constant__ float m_gammaQr; //Rain falling; 4 + b
 __constant__ float m_gammaQs; //Snow falling; 4.0f + d
 __constant__ float m_gammaQi; //Ice falling; 4.0f + d
 
-__constant__ float invBlockSpreadDepth{ 1.0f };
-
 
 // Forward declare device kernels
 
@@ -108,16 +106,6 @@ void initGammasMicroPhysics(void* stream)
     hipMemcpyToSymbolAsync(HIP_SYMBOL(m_gammaQr), &GammaQr, sizeof(float), 0, hipMemcpyHostToDevice, static_cast<hipStream_t>(stream));
     hipMemcpyToSymbolAsync(HIP_SYMBOL(m_gammaQs), &GammaQs, sizeof(float), 0, hipMemcpyHostToDevice, static_cast<hipStream_t>(stream));
     hipMemcpyToSymbolAsync(HIP_SYMBOL(m_gammaQi), &gammaQi, sizeof(float), 0, hipMemcpyHostToDevice, static_cast<hipStream_t>(stream));
-}
-
-void setConstantsMicroPhys(float _invBlockSpreadDepth, void* stream)
-{
-    if (_invBlockSpreadDepth > 0.0f) hipMemcpyToSymbolAsync(HIP_SYMBOL(invBlockSpreadDepth), &_invBlockSpreadDepth, sizeof(float), 0, hipMemcpyHostToDevice, static_cast<hipStream_t>(stream));
-    hipError_t err = hipGetLastError();
-    if (err != hipSuccess) {
-        std::cerr << "error setConstantsMicroPhys: " << hipGetErrorString(err) << std::endl;
-        assert(false);
-    }
 }
 
 using namespace Constants;
@@ -1090,37 +1078,45 @@ __device__ float FPGRFR(const float tempAirK, const float tempGroundC, const flo
 }
 
 
-__global__ void calculateEnvMicroPhysicsGPU(simParams::gridData p, float* _Qv, float* _Qw, float* _Qc, float* _Qr, float* _Qs, float* _Qi,
+__global__ void calculateEnvMicroPhysicsGPU(const gridTable p, int level, float* _Qv, float* _Qw, float* _Qc, float* _Qr, float* _Qs, float* _Qi,
     const float dt, const float speed, const float* _temp, const float* _densAir, const float* _pressure, const int* _groundHeight, const float* _groundpressure,
     float* condens, float* depos, float* freeze, 
     const bool graphActive, const int3 minSelectPos, const int3 maxSelectPos, microPhysicsParams& microPhysicsResult)
 {
     //----------------------------------------------------------------------------------------------------------------------------------//
-    //--------- Formulas and variables from https://research.csiro.au/ccam/wp-content/uploads/sites/520/2024/01/1377337420.pdf ---------//
+    //------ Most Formulas and variables from https://research.csiro.au/ccam/wp-content/uploads/sites/520/2024/01/1377337420.pdf -------//
     //----------------------------------------------------------------------------------------------------------------------------------//
 
     extern __shared__ microPhysicsParams microPhysValuesShared[];
-    int x = threadIdx.x + blockDim.x * blockIdx.x;
-    int y = threadIdx.y + blockDim.y * blockIdx.y;
-    int z = int(ceilf(float(blockIdx.z) * invBlockSpreadDepth)); // Get z index from spread and block index on z dimension.
-    int idx = getIdx(p, x, y, z);
     int idxsData = threadIdx.x + threadIdx.y * blockDim.x;
 
-    bool valid = true;
-    if (x >= p.sizeX || y >= p.sizeY || z >= p.sizeZ) // Avoid outside access
-    {
-        x = 0; y = 0; idx = 0; // Set every index to 0
-        valid = false;
-    }
+    const gridData& grid = p.grid[level];
+    const int gSize = grid.resDecrease == 1 ? 0 : grid.resDecrease;
+    int x = threadIdx.x + blockDim.x * blockIdx.x + gSize;
+    int y = threadIdx.y + blockDim.y * blockIdx.y;
+    int z = int(ceilf(float(blockIdx.z) * grid.invBlockSpreadDepth)) + gSize; // Get z index from spread and block index on z dimension.
 
-    for (; z < fminf(p.sizeZ, ceilf(float(blockIdx.z + 1) * invBlockSpreadDepth)); z++)
+    bool inside = true;
+    bool valid = true;
+    if (x >= grid.sizeX - gSize || y >= grid.sizeY || z >= grid.sizeZ - gSize) inside = false;
+
+    for (; z < fminf(grid.sizeZ - gSize, ceilf(float(blockIdx.z + 1) * grid.invBlockSpreadDepth)) + gSize; z++)
     {
-        idx = getIdx(p, x, y, z);
-        const int idxG = x + z * p.sizeX;
+
+        int idx = inside ? grid.indices[getIdx(grid, x, y, z)] + grid.idxOffset : grid.idxOffset;
+        int idxG = inside ? grid.indicesGround[x + z * grid.sizeX] + grid.idxOffsetGround : grid.idxOffsetGround;
+        if (idx < grid.idxOffset)
+        {
+            idx = grid.idxOffset;
+            idxG = grid.idxOffsetGround;
+            valid = false;
+        }
+        else valid = true;
+
 
         if (graphActive)
         {
-            if (valid) microPhysValuesShared[idxsData].reset();
+            if (valid || inside) microPhysValuesShared[idxsData].reset();
             __syncthreads();
         }
 
@@ -1163,15 +1159,15 @@ __global__ void calculateEnvMicroPhysicsGPU(simParams::gridData p, float* _Qv, f
         float PGACR1{ 0.0f }; // Fallout or growth of hail by wetness
 
         //Setting data
-        const float Qv = _Qv[idx] > 1e-18f ? _Qv[idx] : 0.0f;
-        const float Qw = _Qw[idx] > 1e-18f ? _Qw[idx] : 0.0f;
-        const float Qc = _Qc[idx] > 1e-18f ? _Qc[idx] : 0.0f;
-        const float Qr = _Qr[idx] > 1e-18f ? _Qr[idx] : 0.0f;
-        const float Qs = _Qs[idx] > 1e-18f ? _Qs[idx] : 0.0f;
-        const float Qi = _Qi[idx] > 1e-18f ? _Qi[idx] : 0.0f;
+        const float Qv = _Qv[idx];
+        const float Qw = _Qw[idx];
+        const float Qc = _Qc[idx];
+        const float Qr = _Qr[idx];
+        const float Qs = _Qs[idx];
+        const float Qi = _Qi[idx];
 
-        const float QwMin = 0.001f; // the minimum cloud water content required before rainmaking begins
-        const float QcMin = 0.001f; // the minimum cloud ice content required before snowmaking begins
+        const float QwMin = 0.001f;  // the minimum cloud water content required before rainmaking begins
+        const float QcMin = 0.001f;  // the minimum cloud ice content required before snowmaking begins
         const float QiMin = 0.0006f; // the minimum ice content required before snow turns into ice
 
         float tempK = 0.0f;
@@ -1244,7 +1240,7 @@ __global__ void calculateEnvMicroPhysicsGPU(simParams::gridData p, float* _Qv, f
         if (PGDRY > PGWET) WTerm = 1.0f;
 
         //Limit by speed and add to heat latency.
-        if (tempC < 0 && valid)
+        if (tempC < 0 && valid && inside)
         {
             if (PVCON >= 0) condens[idx] += PVCON = dt * fmin(Qv, speed * PVCON);
             else if (PVCON < 0) condens[idx] += PVCON = dt * fmax(-Qw, speed * PVCON); //Use negative numbers
@@ -1295,7 +1291,7 @@ __global__ void calculateEnvMicroPhysicsGPU(simParams::gridData p, float* _Qv, f
                 else if (PGACR1 < 0) freeze[idx] += PGACR1 = dt * fmax(-Qi, speed * PGACR1); //Use negative numbers
             }
         }
-        else if (valid)
+        else if (valid && inside)
         {
             if (PVCON >= 0) condens[idx] += PVCON = dt * fmin(Qv, speed * PVCON);
             else if (PVCON < 0) condens[idx] += PVCON = dt * fmax(-Qw, speed * PVCON); //Use negative numbers
@@ -1380,7 +1376,7 @@ __global__ void calculateEnvMicroPhysicsGPU(simParams::gridData p, float* _Qv, f
         //PGWET:  | +Qi     |         | (Is included in PGACR1)
         //PGACR1: | +Qr, Qi | -Qr, Qi | (If PGWET and depending on positive or negative)
 
-        if (tempC < 0 && valid)
+        if (tempC < 0 && valid && inside)
         {
             _Qv[idx] += PSSUB * (1 - PTerm1) + PGSUB * (1 - PTerm1) +
                 PREVP * (1 - PTerm1) - PSDEP * (PTerm1)-
@@ -1403,7 +1399,7 @@ __global__ void calculateEnvMicroPhysicsGPU(simParams::gridData p, float* _Qv, f
                 PSACR * (1 - PTerm2) + PRACS * (1 - PTerm2) +
                 PRACI * (1 - PTerm3) + PIACR * (1 - PTerm3) - PGSUB * (1 - PTerm1);
         }
-        else if (valid)
+        else if (valid && inside)
         {
             _Qv[idx] += PREVP * (1 - PTerm1) -
                 PVCON - PVDEP;
@@ -1433,7 +1429,7 @@ __global__ void calculateEnvMicroPhysicsGPU(simParams::gridData p, float* _Qv, f
                 (0 + blockDim.y * blockIdx.y) <= maxSelectPos.y &&
                 ((blockDim.y - 1) + blockDim.y * blockIdx.y) >= minSelectPos.y;
 
-            if (insideRegion)
+            if (insideRegion && inside && valid)
             {
                 float PVVAP = 0.0f;
                 float PVSUB = 0.0f;
@@ -1466,7 +1462,7 @@ __global__ void calculateEnvMicroPhysicsGPU(simParams::gridData p, float* _Qv, f
             // Basically, we grab half of the block, add all the values on the other side and repeat the process.
             for (int i = stride; i > 0; i >>= 1)
             {
-                if (selectedCellInBlock && idxsData < i && idxsData + i < blockDim.x * blockDim.y && valid) // Second check is extra to make sure we don't access outside of our data
+                if (selectedCellInBlock && idxsData < i && idxsData + i < blockDim.x * blockDim.y && valid && inside) // Second check is extra to make sure we don't access outside of our data
                 {
                     microPhysValuesShared[idxsData] = microPhysValuesShared[idxsData] + microPhysValuesShared[idxsData + i];
                 }
@@ -1475,7 +1471,7 @@ __global__ void calculateEnvMicroPhysicsGPU(simParams::gridData p, float* _Qv, f
 
 
             //Using atomicAdd(), we can safely add all block values to a singular value
-            if (selectedCellInBlock && idxsData == 0 && valid)
+            if (selectedCellInBlock && idxsData == 0 && valid && inside)
             {
                 microPhysValuesShared->atomicAddValues(microPhysicsResult, microPhysValuesShared[0]);
             }
@@ -1484,221 +1480,237 @@ __global__ void calculateEnvMicroPhysicsGPU(simParams::gridData p, float* _Qv, f
     }
 }
 
-__global__ void calculateGroundMicroPhysicsGPU(simParams::gridData p, float* _Qrs, float* _Qv, float* _Qgr, float* _Qgs, float* _Qgi,
+__global__ void calculateGroundMicroPhysicsGPU(const gridTable p, int level, float* _Qrs, float* _Qv, float* _Qgr, float* _Qgs, float* _Qgi,
     const float dt, const float speed, float* _tempGround, const float* _tempAir, const float* _densAir, const float* _pressure, const float* groundPressure,
     float* _time, const float irradiance, const float* _windSpeedX, const float* _cloudCover,
     const int* _groundHeight)
 {
-    const int x = threadIdx.x;
-    const int z = blockIdx.x;
-    const int idxG = x + z * p.sizeX;
-    const int y = _groundHeight[idxG]; //Y to use index on environment variables
-    const int idx = getIdx(p, x, y + 1, z);
+    const gridData& grid = p.grid[level];
+    const int gSize = grid.resDecrease == 1 ? 0 : grid.resDecrease;
+    int x = threadIdx.x + blockDim.x * blockIdx.x + gSize;
+    int z = threadIdx.z + blockDim.z * blockIdx.z + gSize;
 
-    if (x >= p.sizeX || y >= p.sizeY || z >= p.sizeZ) return; // Able to return due to no syncing
+    if (x >= grid.sizeX - gSize || z >= grid.sizeZ - gSize) return;
 
-    float PGREVP{ 0.0f }; // Evaporation of (rain)water.
-    //float PSDEP{ 0.0f }; // TODO: Depositional growth of snow 
-    //float PSSUB{ 0.0f }; // TODO: Sublimation of snow
-    //float PIDEP{ 0.0f }; // TODO: Depositional growth of ice 
-    //float PISUB{ 0.0f }; // TODO: Sublimation of ice
-    float PGSMLT{ 0.0f }; // Melting of snow to form water
-    float PGGMLT{ 0.0f };// Melting of ice to form water
-    float PGGFR{ 0.0f };  // Freezing of (rain)water to form ice
-    float PGSFR{ 0.0f }; // Freezing of (rain)water to form snow
-
-    float PGFLW{ 0.0f };  // Water flowing through the ground (through holes in ground) (From Qr to Qrs)
-    float PGDEVP{ 0.0f };  // Evaporation of dry ground
-
-
-    //Setting data
-    const float Qrs = _Qrs[idxG] > 1e-18f ? _Qrs[idxG] : 0.0f;
-    const float Qgr = _Qgr[idxG] > 1e-18f ? _Qgr[idxG] : 0.0f;
-    const float Qgs = _Qgs[idxG] > 1e-18f ? _Qgs[idxG] : 0.0f;
-    const float Qgi = _Qgi[idxG] > 1e-18f ? _Qgi[idxG] : 0.0f;
-    const float Qv = _Qv[idx] > 1e-18f ? _Qv[idx] : 0.0f;
-
-    float condens = 0.0f;
-    float freeze = 0.0f;
-    float depos = 0.0f;
-
-    const float tempGroundC = _tempGround[idxG] - 273.15f;
-    float tempAirK = 0.0f;
-    const float ps = _pressure[idx];
-    const float windSpeed = _windSpeedX[idx];
-    const float cloudCover = _cloudCover[idxG];
-    float Dair = _densAir[idx];
-    float* time = &_time[idxG];
-
-    //Calculating T from potential temp
-    tempAirK = float(_tempAir[idx]) * powf(ps / groundPressure[idxG], Rsd / Cpd);
-    
-
-    //printf("tempGroundC[(%i, %i), %i (Y + 1)]: %f\n", tX, tY, idx, tempGroundC);
-    //printf("TempK[(%i, %i), %i (Y + 1)]: %f\n", tX, tY, idx, tempAirK);
-
-    const float QWS = MForms::ws(tempGroundC, ps);  // Maximum water vapor air can hold
-    const float QWI = MForms::wi(tempGroundC, ps);  // Maximum water vapor cold air can hold
-
-    const float slopeS = MForms::slopePrecip(Dair, Qgs, 1);
-    const float slopeI = MForms::slopePrecip(Dair, Qgi, 2);
-
-    //Setting variables
-    PGREVP = FPGREVP(tempAirK, tempGroundC, ps, Qv, Qgr, irradiance, Dair, windSpeed);
-    PGSMLT = FPGSMLT(tempAirK, tempGroundC, ps, Qgs, Qv, Qgr, irradiance, cloudCover, Dair, windSpeed, dt);
-    PGGMLT = FPGGMLT(tempGroundC, Qgi, Dair, slopeI);
-    PGGFR = FPGGFR(tempAirK, tempGroundC, ps, Qgr, Qv, Qgi, Dair, irradiance, cloudCover, windSpeed, dt);
-    PGSFR = FPGSFR(tempAirK, tempGroundC, ps, Qv, Qgr, Qgs, Dair, windSpeed, dt);
-
-    PGFLW = FPGFLW(Qgr);
-    PGDEVP = FPGDEVP(time, Qgr, Qgs, Qgi, Qrs);
-
-    condens -= PGREVP = dt * fmin(Qgr, speed * PGREVP);
-    freeze -= PGSMLT = dt * fmin(Qgs, speed * PGSMLT);
-    freeze -= PGGMLT = dt * fmin(Qgi, speed * PGGMLT);
-    freeze += PGGFR = dt * fmin(Qgr, speed * PGGFR);
-    freeze += PGSFR = dt * fmin(Qgr, speed * PGSFR);
-
-    PGFLW = dt * fmin(Qgr, speed * PGFLW);
-    condens -= PGDEVP = dt * fmin(Qrs, speed * PGDEVP);
-
-    // Var       Add       Sub       Description
-    //---------------------------------------------
-    //PGREVP: | +Qv     | -Qr     | 
-    //PGSMLT: | +Qr     | -Qs     | 
-    //PGGMLT: | +Qr     | -Qi     | 
-    //PGGFR:  | +Qi     | -Qr     | 
-    //PGSFR:  | +Qs     | -Qr     | 
-    //PGFLW:  | +Qrs    | -Qr     | 
-    //PGDEVP: | +Qv     | -Qrs    | 
-
-    _Qrs[idxG] += PGFLW - PGDEVP;
-    _Qv[idx] += PGREVP + PGDEVP;
-    _Qgr[idxG] += PGSMLT + PGGMLT - PGREVP - PGGFR - PGSFR - PGFLW;
-    _Qgs[idxG] += PGSFR - PGSMLT;
-    _Qgi[idxG] += PGGFR - PGGMLT;
-
-
-    //Adding ground heat
+    for (; z < fminf(grid.sizeZ - gSize, ceilf(float(blockIdx.z + 1) * grid.invBlockSpreadDepth)) + gSize; z++)
     {
-        //const float Mair = 0.02896f; //In kg/mol
-        //const float Mwater = 0.01802f; //In kg/mol
-        //const float XV = (Qv / Mwater) / ((Qv / Mwater) + (1 - Qv) / Mair);
-        //const float Mth = XV * Mwater + (1 - XV) * Mair;
-        //const float Yair = 1.4f, yV = 1.33f;
-        //const float YV = XV * (Mwater / Mth); //Mass fraction of vapor
-        //const float yth = YV * yV + (1 - YV) * Yair; //Weighted average
+        const int idxG = grid.indicesGround[x + z * grid.sizeX] + grid.idxOffsetGround;
+        if (idxG < grid.idxOffsetGround) continue; // In child
 
-        //TODO: get specifics on this
-        // Get specific gas constant
-       // const float cpth = R / (Mth * (yth - 1)); //Not multiplied by yth due to not needing pottemp but normal temp
-        const float cp_soil = 1500.0f; // J/(kg·K)
-        const float rho_soil = 1500.0f; // kg/m3 soil density
-        const float depth_layer = 0.1f; // m depth of ground layer you're modeling
-        const float mass_soil = rho_soil * depth_layer; // kg/m2 of soil
+        const int y = _groundHeight[idxG] + 1; //Y to use index on environment variables
+        if (y >= grid.sizeY) return;
+        const int idx = grid.indices[getIdx(grid, x, y, z)] + grid.idxOffset;
+
+        float PGREVP{ 0.0f }; // Evaporation of (rain)water.
+        //float PSDEP{ 0.0f }; // TODO: Depositional growth of snow 
+        //float PSSUB{ 0.0f }; // TODO: Sublimation of snow
+        //float PIDEP{ 0.0f }; // TODO: Depositional growth of ice 
+        //float PISUB{ 0.0f }; // TODO: Sublimation of ice
+        float PGSMLT{ 0.0f }; // Melting of snow to form water
+        float PGGMLT{ 0.0f };// Melting of ice to form water
+        float PGGFR{ 0.0f };  // Freezing of (rain)water to form ice
+        float PGSFR{ 0.0f }; // Freezing of (rain)water to form snow
+
+        float PGFLW{ 0.0f };  // Water flowing through the ground (through holes in ground) (From Qr to Qrs)
+        float PGDEVP{ 0.0f };  // Evaporation of dry ground
 
 
-        float sumPhaseheat = 0.0f;
+        //Setting data
+        const float Qrs = _Qrs[idxG];
+        const float Qgr = _Qgr[idxG];
+        const float Qgs = _Qgs[idxG];
+        const float Qgi = _Qgi[idxG];
+        const float Qv = _Qv[idx];
 
-        sumPhaseheat += MForms::Lwater(tempGroundC) / (mass_soil * cp_soil) * condens;
-        sumPhaseheat += MForms::Lice(tempGroundC) / (mass_soil * cp_soil) * depos;
-        sumPhaseheat += Lf / (mass_soil * cp_soil) * freeze;
+        float condens = 0.0f;
+        float freeze = 0.0f;
+        float depos = 0.0f;
 
-        _tempGround[idxG] += sumPhaseheat;
+        const float tempGroundC = _tempGround[idxG] - 273.15f;
+        float tempAirK = 0.0f;
+        const float ps = _pressure[idx];
+        const float windSpeed = _windSpeedX[idx];
+        const float cloudCover = _cloudCover[idxG];
+        float Dair = _densAir[idx];
+        float* time = &_time[idxG];
+
+        //Calculating T from potential temp
+        tempAirK = float(_tempAir[idx]) * powf(ps / groundPressure[idxG], Rsd / Cpd);
+
+
+        //printf("tempGroundC[(%i, %i), %i (Y + 1)]: %f\n", tX, tY, idx, tempGroundC);
+        //printf("TempK[(%i, %i), %i (Y + 1)]: %f\n", tX, tY, idx, tempAirK);
+
+        const float QWS = MForms::ws(tempGroundC, ps);  // Maximum water vapor air can hold
+        const float QWI = MForms::wi(tempGroundC, ps);  // Maximum water vapor cold air can hold
+
+        const float slopeS = MForms::slopePrecip(Dair, Qgs, 1);
+        const float slopeI = MForms::slopePrecip(Dair, Qgi, 2);
+
+        //Setting variables
+        PGREVP = FPGREVP(tempAirK, tempGroundC, ps, Qv, Qgr, irradiance, Dair, windSpeed);
+        PGSMLT = FPGSMLT(tempAirK, tempGroundC, ps, Qgs, Qv, Qgr, irradiance, cloudCover, Dair, windSpeed, dt);
+        PGGMLT = FPGGMLT(tempGroundC, Qgi, Dair, slopeI);
+        PGGFR = FPGGFR(tempAirK, tempGroundC, ps, Qgr, Qv, Qgi, Dair, irradiance, cloudCover, windSpeed, dt);
+        PGSFR = FPGSFR(tempAirK, tempGroundC, ps, Qv, Qgr, Qgs, Dair, windSpeed, dt);
+
+        PGFLW = FPGFLW(Qgr);
+        PGDEVP = FPGDEVP(time, Qgr, Qgs, Qgi, Qrs);
+
+        condens -= PGREVP = dt * fmin(Qgr, speed * PGREVP);
+        freeze -= PGSMLT = dt * fmin(Qgs, speed * PGSMLT);
+        freeze -= PGGMLT = dt * fmin(Qgi, speed * PGGMLT);
+        freeze += PGGFR = dt * fmin(Qgr, speed * PGGFR);
+        freeze += PGSFR = dt * fmin(Qgr, speed * PGSFR);
+
+        PGFLW = dt * fmin(Qgr, speed * PGFLW);
+        condens -= PGDEVP = dt * fmin(Qrs, speed * PGDEVP);
+
+        // Var       Add       Sub       Description
+        //---------------------------------------------
+        //PGREVP: | +Qv     | -Qr     | 
+        //PGSMLT: | +Qr     | -Qs     | 
+        //PGGMLT: | +Qr     | -Qi     | 
+        //PGGFR:  | +Qi     | -Qr     | 
+        //PGSFR:  | +Qs     | -Qr     | 
+        //PGFLW:  | +Qrs    | -Qr     | 
+        //PGDEVP: | +Qv     | -Qrs    | 
+
+        _Qrs[idxG] += PGFLW - PGDEVP;
+        _Qv[idx] += PGREVP + PGDEVP;
+        _Qgr[idxG] += PGSMLT + PGGMLT - PGREVP - PGGFR - PGSFR - PGFLW;
+        _Qgs[idxG] += PGSFR - PGSMLT;
+        _Qgi[idxG] += PGGFR - PGGMLT;
+
+
+        //Adding ground heat
+        {
+            //const float Mair = 0.02896f; //In kg/mol
+            //const float Mwater = 0.01802f; //In kg/mol
+            //const float XV = (Qv / Mwater) / ((Qv / Mwater) + (1 - Qv) / Mair);
+            //const float Mth = XV * Mwater + (1 - XV) * Mair;
+            //const float Yair = 1.4f, yV = 1.33f;
+            //const float YV = XV * (Mwater / Mth); //Mass fraction of vapor
+            //const float yth = YV * yV + (1 - YV) * Yair; //Weighted average
+
+            //TODO: get specifics on this
+            // Get specific gas constant
+           // const float cpth = R / (Mth * (yth - 1)); //Not multiplied by yth due to not needing pottemp but normal temp
+            const float cp_soil = 1500.0f; // J/(kg·K)
+            const float rho_soil = 1500.0f; // kg/m3 soil density
+            const float depth_layer = 0.1f; // m depth of ground layer you're modeling
+            const float mass_soil = rho_soil * depth_layer; // kg/m2 of soil
+
+
+            float sumPhaseheat = 0.0f;
+
+            sumPhaseheat += MForms::Lwater(tempGroundC) / (mass_soil * cp_soil) * condens;
+            sumPhaseheat += MForms::Lice(tempGroundC) / (mass_soil * cp_soil) * depos;
+            sumPhaseheat += Lf / (mass_soil * cp_soil) * freeze;
+
+            _tempGround[idxG] += sumPhaseheat;
+        }
     }
 }
 
 
-__global__ void calculatePrecipHittingGroundMicroPhysicsGPU(simParams::gridData p, float* _Qv, float* _Qr, float* _Qs, float* _Qi, float* _Qgr, float* _Qgs, float* _Qgi,
+__global__ void calculatePrecipHittingGroundMicroPhysicsGPU(const gridTable p, int level, float* _Qv, float* _Qr, float* _Qs, float* _Qi, float* _Qgr, float* _Qgs, float* _Qgi,
     const float dt, const float speed, float* _tempGround, const float* _tempAir, const float* _densAir, const float* _pressure, const float* groundPressure,
     const float* _windSpeedX, const int* _groundHeight)
 {
-    const int x = threadIdx.x;
-    const int z = blockIdx.x;
-    const int idxG = x + z * p.sizeX;
-    const int y = _groundHeight[idxG]; //Y to use index on environment variables
-    const int idx = getIdx(p, x, y + 1, z);
+    const gridData& grid = p.grid[level];
+    const int gSize = grid.resDecrease == 1 ? 0 : grid.resDecrease;
+    int x = threadIdx.x + blockDim.x * blockIdx.x + gSize;
+    int z = threadIdx.z + blockDim.z * blockIdx.z + gSize;
 
-    if (x >= p.sizeX || y >= p.sizeY || z >= p.sizeZ) return; // Able to return due to no syncing
+    if (x >= grid.sizeX - gSize || z >= grid.sizeZ - gSize) return;
 
-    float PGRFR{ 0.0f }; // Freezing rain hitting the ground forming ice
-
-
-    //Setting data
-    const float Qgr = _Qgr[idxG] > 1e-18f ? _Qgr[idxG] : 0.0f;
-    const float Qgs = _Qgs[idxG] > 1e-18f ? _Qgs[idxG] : 0.0f;
-    const float Qgi = _Qgi[idxG] > 1e-18f ? _Qgi[idxG] : 0.0f;
-    const float Qv = _Qv[idx] > 1e-18f ? _Qv[idx] : 0.0f;
-    const float Qr = _Qr[idx] > 1e-18f ? _Qr[idx] : 0.0f;
-    const float Qs = _Qs[idx] > 1e-18f ? _Qs[idx] : 0.0f;
-    const float Qi = _Qi[idx] > 1e-18f ? _Qi[idx] : 0.0f;
-
-    float freeze = 0.0f;
-
-    const float tempGroundC = _tempGround[idxG] - 273.15f;
-    float tempAirK = _tempAir[idx];
-    const float ps = _pressure[idx];
-    const float windSpeed = _windSpeedX[idx];
-    float3 fallVel = { 0.0f, 0.0f, 0.0f };
-    float Dair = _densAir[idx];
-
-    //Setting falling velocity and calculate air temp from pottemp  
-    tempAirK = _tempAir[idx] * powf(ps / groundPressure[idxG], Rsd / Cpd);
-    if (Qgr > 0.0f || Qgs > 0.0f || Qgi > 0.0f)
+    for (; z < fminf(grid.sizeZ - gSize, ceilf(float(blockIdx.z + 1) * grid.invBlockSpreadDepth)) + gSize; z++)
     {
-        fallVel = MForms::calculateFallingVelocity(Qgr, Qgs, Qgi, Dair, 3, m_gammaQr, m_gammaQs, m_gammaQi);
-    }
-    
+        const int idxG = grid.indicesGround[x + z * grid.sizeX] + grid.idxOffsetGround;
+        if (idxG < grid.idxOffsetGround) continue; // In child
+
+        const int y = _groundHeight[idxG] + 1; //Y to use index on environment variables
+        if (y >= grid.sizeY) return;
+        const int idx = grid.indices[getIdx(grid, x, y, z)] + grid.idxOffset;
 
 
-    float GR{ 0.0f };
-    float GS{ 0.0f };
-    float GI{ 0.0f };
+        float PGRFR{ 0.0f }; // Freezing rain hitting the ground forming ice
 
-    GR = Qr;
-    GS = Qs;
-    GI = Qi;
+        //Setting data
+        const float Qgr = _Qgr[idxG];
+        const float Qgs = _Qgs[idxG];
+        const float Qgi = _Qgi[idxG];
+        const float Qv = _Qv[idx];
+        const float Qr = _Qr[idx];
+        const float Qs = _Qs[idx];
+        const float Qi = _Qi[idx];
 
-    //Limit
-    GR = dt * fmin(GR * speed, Qr);
-    GS = dt * fmin(GS * speed, Qs);
-    GI = dt * fmin(GI * speed, Qi);
+        float freeze = 0.0f;
 
-    PGRFR = FPGRFR(tempAirK, tempGroundC, ps, Qr, Qv, Qi, Qgr, Qgs, Dair, windSpeed, fallVel);
+        const float tempGroundC = _tempGround[idxG] - 273.15f;
+        float tempAirK = _tempAir[idx];
+        const float ps = _pressure[idx];
+        const float windSpeed = _windSpeedX[idx];
+        float3 fallVel = { 0.0f, 0.0f, 0.0f };
+        float Dair = _densAir[idx];
 
-    if (tempAirK < 273.15f)
-    {
-        freeze += PGRFR = dt * fmin(Qr, speed * PGRFR);
-    }
+        //Setting falling velocity and calculate air temp from pottemp  
+        tempAirK = tempAirK * powf(ps / groundPressure[idxG], Rsd / Cpd);
+        if (Qgr > 0.0f || Qgs > 0.0f || Qgi > 0.0f)
+        {
+            fallVel = MForms::calculateFallingVelocity(Qgr, Qgs, Qgi, Dair, 3, m_gammaQr, m_gammaQs, m_gammaQi);
+        }
 
-    // Var       Add       Sub       Description
-    //---------------------------------------------
-    //PGRFR   | +Qgi    | -Qgr   | Subtract from ground rain
+        float GR{ 0.0f };
+        float GS{ 0.0f };
+        float GI{ 0.0f };
+
+        GR = Qr;
+        GS = Qs;
+        GI = Qi;
+
+        //Limit
+        GR = dt * fmin(GR * speed, Qr);
+        GS = dt * fmin(GS * speed, Qs);
+        GI = dt * fmin(GI * speed, Qi);
+
+        PGRFR = FPGRFR(tempAirK, tempGroundC, ps, Qr, Qv, Qi, Qgr, Qgs, Dair, windSpeed, fallVel);
+
+        if (tempAirK < 273.15f)
+        {
+            freeze += PGRFR = dt * fmin(Qr, speed * PGRFR);
+        }
+
+        // Var       Add       Sub       Description
+        //---------------------------------------------
+        //PGRFR   | +Qgi    | -Qgr   | Subtract from ground rain
 
 
-    _Qr[idx] += -GR;
-    _Qs[idx] += -GS;
-    _Qi[idx] += -GI;
-    _Qgr[idxG] += GR - PGRFR;
-    _Qgs[idxG] += GS;
-    _Qgi[idxG] += GI + PGRFR;
+        _Qr[idx] += -GR;
+        _Qs[idx] += -GS;
+        _Qi[idx] += -GI;
+        _Qgr[idxG] += GR - PGRFR;
+        _Qgs[idxG] += GS;
+        _Qgi[idxG] += GI + PGRFR;
 
-    //Adding ground heat
-    {
-        const float Mair = 0.02896f; //In kg/mol
-        const float Mwater = 0.01802f; //In kg/mol
-        const float XV = (Qv / Mwater) / ((Qv / Mwater) + (1 - Qv) / Mair);
-        const float Mth = XV * Mwater + (1 - XV) * Mair;
-        const float Yair = 1.4f, yV = 1.33f;
-        const float YV = XV * (Mwater / Mth); //Mass fraction of vapor
-        const float yth = YV * yV + (1 - YV) * Yair; //Weighted average
+        //Adding ground heat
+        {
+            const float Mair = 0.02896f; //In kg/mol
+            const float Mwater = 0.01802f; //In kg/mol
+            const float XV = (Qv / Mwater) / ((Qv / Mwater) + (1 - Qv) / Mair);
+            const float Mth = XV * Mwater + (1 - XV) * Mair;
+            const float Yair = 1.4f, yV = 1.33f;
+            const float YV = XV * (Mwater / Mth); //Mass fraction of vapor
+            const float yth = YV * yV + (1 - YV) * Yair; //Weighted average
 
-        // Get specific gas constant
-        const float cpth = R / (Mth * (yth - 1)); //Not multiplied by yth due to not needing pottemp but normal temp
+            // Get specific gas constant
+            const float cpth = R / (Mth * (yth - 1)); //Not multiplied by yth due to not needing pottemp but normal temp
 
-        float sumPhaseheat = 0.0f;
-        sumPhaseheat += Lf / cpth * freeze;
+            float sumPhaseheat = 0.0f;
+            sumPhaseheat += Lf / cpth * freeze;
 
-        _tempGround[idxG] += sumPhaseheat;
+            _tempGround[idxG] += sumPhaseheat;
+        }
     }
 }

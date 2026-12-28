@@ -3,6 +3,7 @@
 #include "environment.hpp"
 
 #include <glm/glm.hpp>
+#include <vector>
 
 class skewTer;
 class colorScheme;
@@ -60,7 +61,7 @@ private:
     // ImGui
     void viewParamValuesPanel(); // Show parameter info on the selected index
     void viewParamsPanel(); // Buttons to view the parameters
-    void slicePanel();
+    void debugViewPanel();
     void editParamsPanel();
     void skewTTexturePanel();
     void setSkewTDataPanel();
@@ -92,6 +93,7 @@ private:
 
     // Other helpers
     float getValueParam(const int index, parameter param);
+    void setGridMins();
 
 
     skewTer* m_skewTObj{nullptr};
@@ -115,25 +117,31 @@ private:
     int m_mousePointingIndex{0};
     glm::ivec3 m_mousePointingPos{0};
     bool m_selectionInGrid{false};
+    int m_selectingGrid = 0;
 
     // Skew-T variables
     int m_skewTidx{0};
     glm::ivec3 m_skewTPos{0};
+    int m_skewTGrid = 0;
 
     // Viewing Settings
     bool m_viewSlice{true};
     bool m_viewGround{false};
     bool m_viewSky{true};
     bool m_wireFrame{false};
+    int m_mininumGridVisible{ 0 };
+    bool m_showGhostCells{false};
     // X = 0, Y = 1, Z = 2
     int m_viewSliceCoord{0};
     int m_atSliceViewSlice{0};
-    int m_minViewX{0};
-    int m_minViewY{0};
-    int m_minViewZ{0};
-    int m_maxViewX{1};
-    int m_maxViewY{1};
-    int m_maxViewZ{1};
+    std::vector<int> m_minViewX = std::vector<int>(MAXGRIDRESOLUTIONS);
+    std::vector<int> m_minViewY = std::vector<int>(MAXGRIDRESOLUTIONS);
+    std::vector<int> m_minViewZ = std::vector<int>(MAXGRIDRESOLUTIONS);
+    std::vector<int> m_maxViewX = std::vector<int>(MAXGRIDRESOLUTIONS);
+    std::vector<int> m_maxViewY = std::vector<int>(MAXGRIDRESOLUTIONS);
+    std::vector<int> m_maxViewZ = std::vector<int>(MAXGRIDRESOLUTIONS);
+
+    std::vector<glm::vec3> m_gridMin; // 0,0 of each grid in world space
 
     // Controls
     float m_mouseWheel{0.0f};

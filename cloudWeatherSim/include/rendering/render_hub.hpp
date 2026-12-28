@@ -87,5 +87,4 @@ private:
     cloudFile* m_cloudFileObj{nullptr};
     cloudFileHub* m_cloudFileHubObj{nullptr};
     const simParams& m_params;
-
 };

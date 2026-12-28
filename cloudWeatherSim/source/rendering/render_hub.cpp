@@ -53,16 +53,18 @@ void cloudRenderer::render(float dt)
 {
     // Update viewer
     gridDataSkyGPU* data = nullptr;
-    bool updateSDF = m_cloudFileObj->updateViewing(data, dt);
-    if (data) m_cudaRenderObj->setDataEnvironment(*data, updateSDF);
+    // TODO: disabled renderer for now
+   // bool updateSDF = m_cloudFileObj->updateViewing(data, dt);
+   // if (data) m_cudaRenderObj->setDataEnvironment(*data, updateSDF);
     
     // Call CUDA rendering
     m_cudaRenderObj->updateCameraSettings(CloudHub.CameraObj().getCamView(),
                                           CloudHub.CameraObj().getCamNear(),
                                           CloudHub.CameraObj().getCamFar());
 
+    // TODO: disabled renderer for now
     // Actually do the rendering
-    m_cudaRenderObj->postRenderClouds(CloudHub.CameraObj().getScrWidth(), CloudHub.CameraObj().getScrHeight());
+    //m_cudaRenderObj->postRenderClouds(CloudHub.CameraObj().getScrWidth(), CloudHub.CameraObj().getScrHeight());
 
     // Draw (Debug) lines and shapes
     m_shapesObj->render(CloudHub.CameraObj().getCamView(), CloudHub.CameraObj().getCamProjection());
@@ -231,7 +233,7 @@ void cloudRenderer::loadFile(const char* cloudFile)
     m_cudaRenderObj->setOnlyRenderResource(true);
 
     // Set camera Position based on grid
-    glm::vec3 pos = glm::vec3(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ) * m_params.data[0].voxelSize;
+    glm::vec3 pos = glm::vec3(m_params.table.grid[0].sizeX, m_params.table.grid[0].sizeY, m_params.table.grid[0].sizeZ) * m_params.table.grid[0].voxelSize;
     glm::vec3 normPos = glm::normalize(pos);
     pos = normPos * distance(pos, glm::vec3(0.0f)) * 1.5f;
     glm::quat rotation = glm::quatLookAt(-normPos, glm::vec3(0, 1, 0));

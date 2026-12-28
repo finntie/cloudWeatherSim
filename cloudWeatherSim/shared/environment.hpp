@@ -264,22 +264,19 @@ struct envDebugData
         if (m_envPressure) delete[] m_envPressure;
     }
 
-    void init(unsigned int sizeX, unsigned int sizeY, unsigned int sizeZ)
+    void init(unsigned int totalSize, unsigned int totalSizeGround, unsigned int totalSizeY)
     {
-        unsigned int totalSize = sizeX * sizeY * sizeZ;
-        unsigned int groundSize = sizeX * sizeZ;
-
         m_envView.init(totalSize);
-        m_groundView.init(groundSize);
-        m_groundHeight = new int[groundSize];
+        m_groundView.init(totalSizeGround);
+        m_groundHeight = new int[totalSizeGround];
 
         m_debugArray0 = new float[totalSize];
         m_debugArray1 = new float[totalSize];
         m_debugArray2 = new float[totalSize];
 
-        m_envTemp = new float[sizeY];
-        m_envVapor = new float[sizeY];
-        m_envPressure = new float[sizeY];
+        m_envTemp = new float[totalSizeY];
+        m_envVapor = new float[totalSizeY];
+        m_envPressure = new float[totalSizeY];
     }
 
     // Variables

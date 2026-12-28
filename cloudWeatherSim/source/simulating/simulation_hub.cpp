@@ -191,7 +191,7 @@ void simulationHub::simulationPanel(gameStates& currentState, const bool initSta
             if (m_setupMenuObj->setupPanel())
             {
                 // Set new params
-                CloudHub.setParams(m_setupMenuObj->getParam());
+                CloudHub.setParams(m_setupMenuObj->confirmParam());
                 m_skewTMakerObj->init();
                 setInitState = true;
                 currentState = gameStates::SKEWT_CREATOR;

@@ -1347,7 +1347,11 @@ void skewTMaker::confirmSkewT(simParams params)
         std::memcpy(CloudHub.CloudSim().ReadTable().skewTData.data.altitude, altitude.data(), altitude.size() * sizeof(float));
     }
 
-    CloudHub.CloudSim().ReadTable().initEnvironment(params);
+	// Loop over every grid and initialize it
+	for (int i = 0; i < params.table.grids; i++)
+	{
+		CloudHub.CloudSim().ReadTable().initEnvironment(params.table, i);
+	}
 
     // Quats for roll and pitch to 45 and -45
     glm::quat qRoll = glm::angleAxis(glm::radians(45.0f), glm::vec3(0, 1, 0));
@@ -1356,10 +1360,10 @@ void skewTMaker::confirmSkewT(simParams params)
     glm::quat InputRotation = qRoll * qPitch;
     // Set camera rotation
     m_cameraRot = InputRotation;
-    // Offset location based on size
-    glm::vec3 middle = glm::vec3(float(params.data[0].sizeX) * 0.5f, float(params.data[0].sizeY) * 0.5f, float(params.data[0].sizeZ) * 0.5f);
+    // Offset location based on main grid size
+    glm::vec3 middle = glm::vec3(float(params.table.grid[0].sizeX) * 0.5f, float(params.table.grid[0].sizeY) * 0.5f, float(params.table.grid[0].sizeZ) * 0.5f);
     glm::vec3 dir = InputRotation * glm::vec3(0, 0, -1) * -1.0f;
-    m_cameraPos = middle + dir * float(params.data[0].sizeX) * 2.0f;  // Offset by distance of 2x gridsizeX towards negative direction
+    m_cameraPos = middle + dir * float(params.table.grid[0].sizeX * params.table.grid[0].voxelSize) * 2.0f;  // Offset by distance of 2x gridsizeX towards negative direction
 
     m_skewTConfirmed = true;
     doneMakingSkewT = true;

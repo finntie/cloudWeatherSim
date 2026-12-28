@@ -77,8 +77,9 @@ void skewTer::setStartHeight(const int height)
 	m_skewT.heightPos = height;
 }
 
-void skewTer::setAllArrays(float* T, float* D, float* Ps)
+void skewTer::setAllArrays(int newHeight, float* T, float* D, float* Ps)
 {
+	m_skewT.size = newHeight;
 	m_skewT.temps.assign(T, T + m_skewT.size);
 	m_skewT.dewPoints.assign(D, D + m_skewT.size);
 	m_skewT.pressures.assign(Ps, Ps + m_skewT.size);

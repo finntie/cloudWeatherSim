@@ -52,14 +52,15 @@ simulationEditor::~simulationEditor()
 void simulationEditor::init() 
 {
     setSliceMinMax(false);
-    m_envEditData->init(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ);
+    m_envEditData->init(m_params.table.totalSize, m_params.table.totalGroundSize, m_params.table.totalYSize);
     GPUSetEnv(true);
     initializeSkewT();
 
+    setGridMins();
     m_tracingObj->init();
 
-    // Set camera Position based on grid
-    glm::vec3 pos = glm::vec3(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ) * m_params.data[0].voxelSize;
+    // Set camera Position based on the main grid
+    glm::vec3 pos = glm::vec3(m_params.table.grid[0].sizeX, m_params.table.grid[0].sizeY, m_params.table.grid[0].sizeZ) * m_params.table.grid[0].voxelSize;
     glm::vec3 normPos = glm::normalize(pos);
     pos = normPos * distance(pos, glm::vec3(0.0f)) * 1.5f;
     glm::quat rotation = glm::quatLookAt(-normPos, glm::vec3(0,1,0));
@@ -71,7 +72,7 @@ void simulationEditor::resize()
 {
     if (m_envEditData) delete m_envEditData;
     m_envEditData = new envDebugData();
-    m_envEditData->init(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ);
+    m_envEditData->init(m_params.table.totalSize, m_params.table.totalGroundSize, m_params.table.totalYSize);
     GPUSetEnv(true);
     initializeSkewT();
 
@@ -141,23 +142,32 @@ void simulationEditor::setColorScheme()
 void simulationEditor::updateValues() 
 {
     // Mouse pos index
-    const int pointingAtIdx = m_tracingObj->getVoxelAtMouse();
-    if (pointingAtIdx == -1)
+    glm::ivec3 mouseGridCoords = glm::ivec3(0,0,0);
+    int gridIdx = 0;
+    // If we find a voxel, set the values
+    m_selectionInGrid = false;
+    if (m_tracingObj->getVoxelAtMouse(mouseGridCoords, gridIdx, m_showGhostCells))
     {
-        m_selectionInGrid = false;
+        const gridData& grid = m_params.table.grid[gridIdx];
+        int newIdx = grid.indicesCPU[getIdx(grid, mouseGridCoords.x, mouseGridCoords.y, mouseGridCoords.z)] + grid.idxOffset;
+        if (newIdx >= grid.idxOffset)
+        {
+            m_mousePointingIndex = newIdx;
+            m_mousePointingPos = mouseGridCoords;
+            m_selectingGrid = gridIdx;
+            m_selectionInGrid = true;
+        }
     }
-    else
-    {
-        m_selectionInGrid = true;
-        m_mousePointingIndex = pointingAtIdx;  // Do not change if invalid index
-    }
-    getCoord(m_params.data[0], m_mousePointingIndex, m_mousePointingPos.x, m_mousePointingPos.y, m_mousePointingPos.z);
+    // Make sure its valid
+    if (m_mousePointingIndex < 0 || m_mousePointingIndex >= m_params.table.grid[m_selectingGrid].size + m_params.table.grid[m_selectingGrid].idxOffset) m_mousePointingIndex = 0;
+
 
     // If space is pressed, updateInput skewT index
     if (CloudHub.InputObj().keyDown(newInput::SPACEBAR))
     {
         m_skewTidx = m_mousePointingIndex;
-        getCoord(m_params.data[0], m_skewTidx, m_skewTPos.x, m_skewTPos.y, m_skewTPos.z);
+        m_skewTPos = m_mousePointingPos;
+        m_skewTGrid = m_selectingGrid;
     }
 }
 
@@ -165,14 +175,20 @@ void simulationEditor::initializeSkewT()
 {
     // Initialize skewTer
     {
-        float* temps = new float[m_params.data[0].sizeY];
-        float* dewPoints = new float[m_params.data[0].sizeY];
+        // Using size Y of the last grid since this has the most y values
+        int biggestY = m_params.table.grid[m_params.table.grids - 1].sizeY;
+
+        float* temps = new float[biggestY];
+        float* dewPoints = new float[biggestY];
+        std::memset(temps, 0, biggestY * sizeof(float));
+        std::memset(dewPoints, 0, biggestY * sizeof(float));
 
         dataToSkewTData(temps, dewPoints);
 
         skewTer::skewTInfo skewT;
-        skewT.init(m_params.data[0].sizeY, temps, dewPoints, m_envEditData->m_envPressure);
-        m_skewTidx = (m_envEditData->m_groundHeight[0] + 1) * m_params.data[0].sizeX;
+        
+        skewT.init(biggestY, temps, dewPoints, m_envEditData->m_envPressure);
+        m_skewTidx = (m_envEditData->m_groundHeight[0] + 1) * m_params.table.grid[0].sizeX; // Generalize idx first
         m_skewTObj->setSkewT(skewT);
 
         delete[] temps;
@@ -185,9 +201,11 @@ void simulationEditor::dataToSkewTData(float* temp, float* dew)
     const int x = m_skewTPos.x;
     const int y = m_skewTPos.y;
     const int z = m_skewTPos.z;
+    const gridData& grid = m_params.table.grid[m_skewTGrid];
 
+    // Just start by filling main grid
     // Use i for our y lookup, gathering all data up into the sky
-    for (int i = 0; i < m_params.data[0].sizeY; i++)
+    for (int i = 0; i < grid.sizeY; i++)
     {
         if (i < y)
         {
@@ -195,8 +213,13 @@ void simulationEditor::dataToSkewTData(float* temp, float* dew)
             dew[i] = 0.0f;
             continue;
         }
-        const int idx = getIdx(m_params.data[0], x, i, z);
-        const int idxG = x + z * m_params.data[0].sizeX;
+        const int idx = grid.indicesCPU[getIdx(grid, x, i, z)] + grid.idxOffset;
+        if (idx < grid.idxOffset)
+        {
+            printf("Selection is not valid it seems, how? \n");
+            assert(true);
+        }
+        const int idxG = grid.indicesGroundCPU[x + z * grid.sizeX] + grid.idxOffsetGround;
 
         const float Tz = float(m_envEditData->m_envView.potTemp[idx]) - 273.15f;
         const float T = MForms::potentialTemp(Tz, m_envEditData->m_groundView.P[idxG], m_envEditData->m_envView.pressure[idx]);
@@ -237,7 +260,7 @@ void simulationEditor::update(bool editing, bool skewT)
     updateSkewT(skewT);
 
     // View debug data
-    m_tracingObj->resetGrid(false);
+    m_tracingObj->resetTraceGridVoxels(false);
     viewDebugSky();
     viewDebugGround();
 
@@ -245,12 +268,14 @@ void simulationEditor::update(bool editing, bool skewT)
     CloudHub.CloudRender().CloudFile().tryCreateFrame(m_envEditData->m_envView, m_envEditData->m_groundView, m_time);
 
     // View cursor
-    CloudHub.CloudRender().shapesGLObj().AddVoxel((glm::vec3(m_mousePointingPos) + 0.5f) * m_params.data[0].voxelSize, m_params.data[0].voxelSize, Colors::WhiteA);
+    glm::vec3 pos = (glm::vec3(m_mousePointingPos) + 0.5f) * m_params.table.grid[m_selectingGrid].voxelSize + m_gridMin[m_selectingGrid];
+    CloudHub.CloudRender().shapesGLObj().AddVoxel(pos, m_params.table.grid[m_selectingGrid].voxelSize, Colors::WhiteA);
 
     // Mouse/camera cursor
     glm::vec3 mousepos3D = CloudHub.CameraObj().getMousePos3D();
-    CloudHub.CloudRender().shapesGLObj().AddCircle(mousepos3D, 0.5f, glm::vec3(0, 1, 0), glm::vec4(1.0));
-    CloudHub.CloudRender().shapesGLObj().AddFilledSquare(mousepos3D, 0.5f, glm::vec3(0, 1, 0), glm::vec4(1.0));
+    float cursorSize = distance(CloudHub.CameraObj().getCamPos(), mousepos3D) / 100.0f;
+    CloudHub.CloudRender().shapesGLObj().AddCircle(mousepos3D, cursorSize, glm::vec3(0, 1, 0), glm::vec4(1.0));
+    CloudHub.CloudRender().shapesGLObj().AddFilledSquare(mousepos3D, cursorSize, glm::vec3(0, 1, 0), glm::vec4(1.0));
 
     // Reset values
     m_mouseWheel = CloudHub.InputObj().mouseScroll();
@@ -281,22 +306,30 @@ void simulationEditor::updateSkewT(bool skewTView)
 {
     if (skewTView)
     {
+        // Using size Y of the last grid since this has the most y values
+        //int biggestY = m_params.table.grid[m_params.table.grids - 1].sizeY;
+
+        const gridData& grid = m_params.table.grid[m_skewTGrid];
+
         // Small SkewT Index check
-        int idxG = m_skewTPos.x + m_skewTPos.z * m_params.data[0].sizeX;
+        const int idxG = grid.indicesGroundCPU[m_skewTPos.x + m_skewTPos.z * grid.sizeX] + grid.idxOffsetGround;
+        if (idxG < grid.idxOffsetGround) return; // Invalid
         if (m_skewTPos.y <= m_envEditData->m_groundHeight[idxG])
         {
             // Update new coordinate to be above ground
             int newY = m_envEditData->m_groundHeight[idxG] + 1;
-            m_skewTPos.y = newY < m_params.data[0].sizeY ? newY : m_params.data[0].sizeY - 1;
-            m_skewTidx = getIdx(m_params.data[0], m_skewTPos.x, m_skewTPos.y, m_skewTPos.z);
+            m_skewTPos.y = newY < grid.sizeY ? newY : grid.sizeY - 1;
+            m_skewTidx = grid.indicesCPU[getIdx(grid, m_skewTPos.x, m_skewTPos.y, m_skewTPos.z)] + grid.idxOffset;
         }
 
         // Copy over data at the skewT idx to our skewT class
-        float* temps = new float[m_params.data[0].sizeY];
-        float* dewPoints = new float[m_params.data[0].sizeY];
+        float* temps = new float[grid.sizeY];
+        float* dewPoints = new float[grid.sizeY];
+        std::memset(temps, 0, grid.sizeY * sizeof(float));
+        std::memset(dewPoints, 0, grid.sizeY * sizeof(float));
         dataToSkewTData(temps, dewPoints);
 
-        m_skewTObj->setAllArrays(temps, dewPoints, m_envEditData->m_envPressure);
+        m_skewTObj->setAllArrays(grid.sizeY, temps, dewPoints, &m_envEditData->m_envPressure[grid.idxOffsetY]);
 
 
         m_skewTObj->setStartHeight(m_skewTPos.y);
@@ -332,12 +365,18 @@ void simulationEditor::controls()
     if (m_viewSlice && CloudHub.InputObj().keyDown(newInput::LEFT_CONTROL) && m_mouseWheel != CloudHub.InputObj().mouseScroll())
     {
         const int scroll = int(m_mouseWheel) - int(CloudHub.InputObj().mouseScroll());
-        int sliceMaxCoord = m_params.data[0].sizeX - 1;
-        if (m_viewSliceCoord == 0) sliceMaxCoord = m_params.data[0].sizeX - 1;
-        else if (m_viewSliceCoord == 1) sliceMaxCoord = m_params.data[0].sizeY - 1;
-        else if (m_viewSliceCoord == 2) sliceMaxCoord = m_params.data[0].sizeZ - 1;
 
-        m_atSliceViewSlice = std::clamp(m_atSliceViewSlice + scroll, 0, sliceMaxCoord);
+        int sliceMaxCoord = 0;
+        switch (m_viewSliceCoord)
+        {
+        case 0: sliceMaxCoord = m_params.table.grid[m_mininumGridVisible].sizeX - 1; break;
+        case 1: sliceMaxCoord = m_params.table.grid[m_mininumGridVisible].sizeY - 1; break;
+        case 2: sliceMaxCoord = m_params.table.grid[m_mininumGridVisible].sizeZ - 1; break;
+        default: break;
+        }
+        int ghostCell = !m_showGhostCells && m_mininumGridVisible != 0 && m_viewSliceCoord != 1 ? m_params.table.grid[m_mininumGridVisible].resDecrease : 0;
+
+        m_atSliceViewSlice = std::clamp(m_atSliceViewSlice + scroll, ghostCell, sliceMaxCoord - ghostCell);
         setSliceMinMax(!m_viewSlice);
     }
 }
@@ -356,7 +395,7 @@ void simulationEditor::viewPanel()
     ImGui::Begin("View Params");
     {
         viewParamsPanel();
-        slicePanel();
+        debugViewPanel();
     }
     ImGui::End();
 }
@@ -405,11 +444,14 @@ void simulationEditor::viewParamValuesPanel()
     int x = m_mousePointingPos.x;
     int y = m_mousePointingPos.y;
     int z = m_mousePointingPos.z;
-    const int Gidx = x + z * m_params.data[0].sizeX;
+    const gridData& grid = m_params.table.grid[m_selectingGrid];
+    int Gidx = grid.indicesCPU[x + z * grid.sizeX] + grid.idxOffsetGround;
+    if (Gidx < grid.idxOffset) Gidx = 0;
 
     ImGui::Indent();
     ImGui::Text("%s", std::string("X: " + std::to_string(x) + ", Y: " + std::to_string(y) + ", Z: " + std::to_string(z)).c_str());
-    ImGui::Text("%s", std::string("Meters Per Voxel: " + std::to_string(m_params.data[0].voxelSize)).c_str());
+    ImGui::Text("%s", std::string("Viewing nested grid #: " + std::to_string(m_selectingGrid)).c_str());
+    ImGui::Text("%s", std::string("Meters Per Voxel: " + std::to_string(grid.voxelSize)).c_str());
     ImGui::Text(
         "--Sky--\nPot Temp: \nQv: \nQw: \nQc: \nQr: \nQs: \nQi: \nWind: \nPressure: \nDebug1: \nDebug2: \nDebug3: "
         "\n--Ground--\nTemp: \nWater: \nQr: \nQs: \nQi: ");
@@ -443,9 +485,9 @@ void simulationEditor::viewParamsPanel()
 	{
 		ImGui::Text("View parameter of:");
 		if (ImGui::Button("Temp")) m_viewParamSky = POTTEMP;	ImGui::SameLine();
-		if (ImGui::Button("Wind")) m_viewParamSky = WINDX;	ImGui::SameLine();
-		if (ImGui::Button("Ps"))   m_viewParamSky = PRESSURE;		ImGui::SameLine();
-		if (ImGui::Button("Qv"))   m_viewParamSky = QV;		ImGui::SameLine();
+		if (ImGui::Button("Wind")) m_viewParamSky = WINDX;	    ImGui::SameLine();
+		if (ImGui::Button("Ps"))   m_viewParamSky = PRESSURE;	ImGui::SameLine();
+		if (ImGui::Button("Qv"))   m_viewParamSky = QV;		    ImGui::SameLine();
 		if (ImGui::Button("Qw"))   m_viewParamSky = QW;
 		if (ImGui::Button("Qc"))   m_viewParamSky = QC;		ImGui::SameLine();
 		if (ImGui::Button("Qr"))   m_viewParamSky = QR;		ImGui::SameLine();
@@ -488,7 +530,7 @@ void simulationEditor::viewParamsPanel()
 
 }
 
-void simulationEditor::slicePanel() 
+void simulationEditor::debugViewPanel() 
 {
     static bool startOpen = false;
     if (!startOpen) 
@@ -497,41 +539,65 @@ void simulationEditor::slicePanel()
         ImGui::SetNextItemOpen(true);
     }
 
-    if (ImGui::TreeNode("View-Slice"))
+    if (ImGui::TreeNode("Debug-View"))
     {
-        static int sliceMaxCoord = m_params.data[0].sizeX - 1;
-
-        if (ImGui::Checkbox("Use Slice View", &m_viewSlice))
-        {
-            setSliceMinMax(!m_viewSlice);
-        }
-
-        if (ImGui::RadioButton("Slice X", &m_viewSliceCoord, 0))
-        {
-            setSliceMinMax(!m_viewSlice);
-            sliceMaxCoord = m_params.data[0].sizeX - 1;
-        }
-        ImGui::SameLine();
-        if (ImGui::RadioButton("Slice Y", &m_viewSliceCoord, 1))
-        {
-            setSliceMinMax(!m_viewSlice);
-            sliceMaxCoord = m_params.data[0].sizeY - 1;
-        }
-        ImGui::SameLine();
-        if (ImGui::RadioButton("Slice Z", &m_viewSliceCoord, 2))
-        {
-            setSliceMinMax(!m_viewSlice);
-            sliceMaxCoord = m_params.data[0].sizeZ - 1;
-        }
-
-        if (ImGui::SliderInt("Slice Layer", &m_atSliceViewSlice, 0, sliceMaxCoord))
-        {
-            setSliceMinMax(!m_viewSlice);
-        }
+        static int shownGrids = m_params.table.grids;
+        bool changedNumGrids = false;
+        bool changedSlice = false;
 
         ImGui::Checkbox("Show Ground", &m_viewGround);
         ImGui::Checkbox("Show Sky", &m_viewSky);
         ImGui::Checkbox("WireFrame", &m_wireFrame);
+
+        if (ImGui::SliderInt("Show # of nested grids", &shownGrids, 1, m_params.table.grids))
+        {
+            m_mininumGridVisible = m_params.table.grids - shownGrids;
+            changedNumGrids = true;
+        }
+        if (ImGui::Checkbox("Show ghost Cells", &m_showGhostCells))
+        {
+            m_tracingObj->updateGridsBounds(m_showGhostCells);
+            setGridMins();
+        }
+
+        int sliceMaxCoord = 0;
+        switch (m_viewSliceCoord)
+        {
+        case 0: sliceMaxCoord = m_params.table.grid[m_mininumGridVisible].sizeX - 1; break;
+        case 1: sliceMaxCoord = m_params.table.grid[m_mininumGridVisible].sizeY - 1; break;
+        case 2: sliceMaxCoord = m_params.table.grid[m_mininumGridVisible].sizeZ - 1; break;
+        default: break;
+        }
+        int ghostCell = !m_showGhostCells && m_mininumGridVisible != 0 && m_viewSliceCoord != 1 ? m_params.table.grid[m_mininumGridVisible].resDecrease : 0;
+        
+        if (changedNumGrids) m_atSliceViewSlice = std::clamp(m_atSliceViewSlice, ghostCell, sliceMaxCoord - ghostCell);
+
+        if (ImGui::Checkbox("Use Slice View", &m_viewSlice)) changedSlice = true;
+
+        if (ImGui::RadioButton("Slice X", &m_viewSliceCoord, 0))
+        {
+            changedSlice = true;
+            sliceMaxCoord = m_params.table.grid[m_mininumGridVisible].sizeX - 1;
+        }
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Slice Y", &m_viewSliceCoord, 1))
+        {
+            changedSlice = true;
+            sliceMaxCoord = m_params.table.grid[m_mininumGridVisible].sizeY - 1;
+        }
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Slice Z", &m_viewSliceCoord, 2))
+        {
+            changedSlice = true;
+            sliceMaxCoord = m_params.table.grid[m_mininumGridVisible].sizeZ - 1;
+        }
+
+        if (ImGui::SliderInt("Slice Layer", &m_atSliceViewSlice, ghostCell, sliceMaxCoord - ghostCell)) changedSlice = true;
+
+        if (changedSlice || changedNumGrids)
+        {
+            setSliceMinMax(!m_viewSlice);
+        }
 
         ImGui::TreePop();
     }
@@ -567,9 +633,9 @@ void simulationEditor::editParamsPanel()
 
 		ImGui::Text("%s", std::string("Currently Editing: " + std::to_string(m_editParamSky)).c_str());
 		ImGui::Text("Edit parameter of:");
-		if (ImGui::Button("Temp")) m_editParamSky = POTTEMP;		ImGui::SameLine();
+		if (ImGui::Button("Temp")) m_editParamSky = POTTEMP;	ImGui::SameLine();
 		if (ImGui::Button("Wind")) m_editParamSky = WINDX;		ImGui::SameLine();
-		if (ImGui::Button("Qv")) m_editParamSky = QV;		ImGui::SameLine();
+		if (ImGui::Button("Qv")) m_editParamSky = QV;		    ImGui::SameLine();
 		if (ImGui::Button("Qw")) m_editParamSky = QW;
 		if (ImGui::Button("Qc")) m_editParamSky = QC;		ImGui::SameLine();
 		if (ImGui::Button("Qr")) m_editParamSky = QR;		ImGui::SameLine();
@@ -725,15 +791,11 @@ void simulationEditor::shortCutViewDataPanel()
 
 void simulationEditor::viewTooltipDataPanel() 
 {
-    int x = 0, y = 0, z = 0;
-    getCoord(m_params.data[0], m_mousePointingIndex, x, y, z);
-    const int idx = m_mousePointingIndex;
+    const float height = m_mousePointingPos.y * m_params.table.grid[m_selectingGrid].voxelSize;
+    const float Tz = float(m_envEditData->m_envView.potTemp[m_mousePointingIndex]) - 273.15f;
+    const float T = MForms::potentialTemp(Tz, m_envEditData->m_groundView.P[m_mousePointingPos.x], m_envEditData->m_envView.pressure[m_mousePointingIndex]);
 
-    const float height = y * m_params.data[0].voxelSize;
-    const float Tz = float(m_envEditData->m_envView.potTemp[idx]) - 273.15f;
-    const float T = MForms::potentialTemp(Tz, m_envEditData->m_groundView.P[int(x)], m_envEditData->m_envView.pressure[idx]);
-
-    const float rs = MForms::ws(T, m_envEditData->m_envView.pressure[idx]);
+    const float rs = MForms::ws(T, m_envEditData->m_envView.pressure[m_mousePointingIndex]);
     const float RH = m_envEditData->m_envView.Qv[m_mousePointingIndex] / rs * 100;
     // Dew point calculation https://www.omnicalculator.com/physics/dew-point
     float dew = 0.0f;
@@ -1028,11 +1090,11 @@ void simulationEditor::viewBrush()
 
         const int brushSizeI = int(ceil(m_brushSize));
         const float maxBrushSize = m_brushSize * m_brushSize;
-        for (int zb = std::max(0, z - brushSizeI); zb < std::min(m_params.data[0].sizeZ, z + brushSizeI); zb++)
+        for (int zb = std::max(0, z - brushSizeI); zb < std::min(m_params.table.grid[0].sizeZ, z + brushSizeI); zb++)
         {
-            for (int yb = std::max(0, y - brushSizeI); yb < std::min(m_params.data[0].sizeY, y + brushSizeI); yb++)
+            for (int yb = std::max(0, y - brushSizeI); yb < std::min(m_params.table.grid[0].sizeY, y + brushSizeI); yb++)
             {
-                for (int xb = std::max(0, x - brushSizeI); xb < std::min(m_params.data[0].sizeX, x + brushSizeI); xb++)
+                for (int xb = std::max(0, x - brushSizeI); xb < std::min(m_params.table.grid[0].sizeX, x + brushSizeI); xb++)
                 {
                     const int dx = xb - x;
                     const int dy = yb - y;
@@ -1042,7 +1104,7 @@ void simulationEditor::viewBrush()
 
                     if (distance > maxBrushSize) continue;
 
-                    CloudHub.CloudRender().shapesGLObj().AddVoxel((glm::vec3(xb, yb, zb) + 0.5f) * m_params.data[0].voxelSize, m_params.data[0].voxelSize, Colors::WhiteA);
+                    CloudHub.CloudRender().shapesGLObj().AddVoxel((glm::vec3(xb, yb, zb) + 0.5f) * m_params.table.grid[0].voxelSize, m_params.table.grid[0].voxelSize, Colors::WhiteA);
                 }
             }
         }
@@ -1129,9 +1191,9 @@ void simulationEditor::viewSelect()
         int sx1 = std::max(0, std::min(m_corners[0].x, m_corners[1].x));
         int sy1 = std::max(0, std::min(m_corners[0].y, m_corners[1].y));
         int sz1 = std::max(0, std::min(m_corners[0].z, m_corners[1].z));
-        int sx2 = std::min(m_params.data[0].sizeX - 1, std::max(m_corners[1].x, m_corners[0].x));
-        int sy2 = std::min(m_params.data[0].sizeY - 1, std::max(m_corners[1].y, m_corners[0].y));
-        int sz2 = std::min(m_params.data[0].sizeZ - 1, std::max(m_corners[1].z, m_corners[0].z));
+        int sx2 = std::min(m_params.table.grid[0].sizeX - 1, std::max(m_corners[1].x, m_corners[0].x));
+        int sy2 = std::min(m_params.table.grid[0].sizeY - 1, std::max(m_corners[1].y, m_corners[0].y));
+        int sz2 = std::min(m_params.table.grid[0].sizeZ - 1, std::max(m_corners[1].z, m_corners[0].z));
 
         for (int sz = sz1; sz <= sz2; sz++)
         {
@@ -1139,7 +1201,7 @@ void simulationEditor::viewSelect()
             {
                 for (int sx = sx1; sx <= sx2; sx++)
                 {
-                    CloudHub.CloudRender().shapesGLObj().AddVoxel((glm::vec3(sx, sy, sz) + 0.5f) * m_params.data[0].voxelSize, m_params.data[0].voxelSize, color);
+                    CloudHub.CloudRender().shapesGLObj().AddVoxel((glm::vec3(sx, sy, sz) + 0.5f) * m_params.table.grid[0].voxelSize, m_params.table.grid[0].voxelSize, color);
                 }
             }
         }
@@ -1189,23 +1251,20 @@ void simulationEditor::usePicker()
 {
     if (CloudHub.InputObj().keyDown(newInput::LEFT_ALT))
     {
-        if (!isOutside(m_params.data[0], m_mousePointingPos.x, m_mousePointingPos.y, m_mousePointingPos.z))
+        if (m_viewParamSky == WINDX || m_viewParamSky == WINDY || m_viewParamSky == WINDZ)
         {
-            if (m_viewParamSky == WINDX || m_viewParamSky == WINDY || m_viewParamSky == WINDZ)
-            {
-                // Using normalize and dividing will result in exact value if trying to set value
-                glm::vec3 value;
-                value.x = m_applyValue = getValueParam(m_mousePointingIndex, WINDX);
-                value.x = m_applyValue = getValueParam(m_mousePointingIndex, WINDY);
-                value.x = m_applyValue = getValueParam(m_mousePointingIndex, WINDZ);
+            // Using normalize and dividing will result in exact value if trying to set value
+            glm::vec3 value;
+            value.x = m_applyValue = getValueParam(m_mousePointingIndex, WINDX);
+            value.x = m_applyValue = getValueParam(m_mousePointingIndex, WINDY);
+            value.x = m_applyValue = getValueParam(m_mousePointingIndex, WINDZ);
 
-                m_valueDir = glm::normalize(value);
-                m_applyValue = value.x / m_valueDir.x;
-            }
-            else
-            {
-                m_applyValue = getValueParam(m_mousePointingIndex, m_viewParamSky);
-            }
+            m_valueDir = glm::normalize(value);
+            m_applyValue = value.x / m_valueDir.x;
+        }
+        else
+        {
+            m_applyValue = getValueParam(m_mousePointingIndex, m_viewParamSky);
         }
     }
 }
@@ -1214,101 +1273,132 @@ void simulationEditor::viewDebugSky()
 {
     if (!m_viewSky) return;
 
-	// Usage of min and max view to possibly use slices
-	for (int z = m_minViewZ; z < m_maxViewZ; z++)
-	{
-		for (int y = m_minViewY; y < m_maxViewY; y++)
-		{
-			for (int x = m_minViewX; x < m_maxViewX; x++)
-			{
-				const int idx = getIdx(m_params.data[0], x, y, z);
-				const int idxG = x + z * m_params.data[0].sizeX;
-				if (y <= m_envEditData->m_groundHeight[idxG]) 
-				{
-					continue; // Ignore
-				}
+    // For each grid we need to add voxels
+    for (int i = m_mininumGridVisible; i < m_params.table.grids; i++)
+    {
+        const gridData& grid = m_params.table.grid[i];
+        // Set min and max z so they correctly account for ghost cells, y does not care about gSize
+        const int gSize = m_showGhostCells || i == 0 ? 0 : grid.resDecrease;
+        int minX = std::max(m_minViewX[i], gSize);
+        int minZ = std::max(m_minViewZ[i], gSize);
+        int maxX = std::min(m_maxViewX[i], grid.sizeX - gSize);
+        int maxZ = std::min(m_maxViewZ[i], grid.sizeZ - gSize);
 
-				glm::vec3 color{};
-				switch (m_viewParamSky)
-				{
-				case POTTEMP:
-				{
-					//Get temp
-					const float Tz = float(m_envEditData->m_envView.potTemp[idx]) - 273.15f;
-					const float T = MForms::potentialTemp(Tz, m_envEditData->m_groundView.P[idxG], m_envEditData->m_envView.pressure[idx]) + 273.15f;
+        // Usage of min and max view to possibly use slices
+        for (int z = minZ; z < maxZ; z++)
+        {
+            for (int y = m_minViewY[i]; y < m_maxViewY[i]; y++)
+            {
+                for (int x = minX; x < maxX; x++)
+                {
+                    const int idx = grid.indicesCPU[getIdx(grid, x, y, z)] + grid.idxOffset;
+                    const int idxG = grid.indicesGroundCPU[x + z * grid.sizeX] + grid.idxOffsetGround;
+                    if (idx < grid.idxOffset || idxG < grid.idxOffsetGround || y <= m_envEditData->m_groundHeight[idxG])
+                    {
+                        continue; // Ignore
+                    }
+                    if (m_showGhostCells && hasChild(m_params.table, i) && isInChildOverlap(m_params.table.grid[i + 1], x, z))
+                    {
+                        continue; // Dont want to show parents which would otherwise overlap with the ghost cells
+                    }
 
-					m_colorSchemeObj->getColor("TemperatureSky", T, color);
-					break;
-				}
-				case QV:
-					m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qv[idx], color);
-					break;
-				case QW:
-					m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qw[idx], color);
-					break;
-				case QC:
-					m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qc[idx], color);
-					break;
-				case QR:
-					m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qr[idx], color);
-					break;
-				case QS:
-					m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qs[idx], color);
-					break;
-				case QI:
-					m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qi[idx], color);
-					break;
-				case WINDX:
-				case WINDY:
-				case WINDZ:
-					m_colorSchemeObj->getColor("velField", glm::length(glm::vec3(m_envEditData->m_envView.velFieldX[idx], m_envEditData->m_envView.velFieldY[idx], m_envEditData->m_envView.velFieldZ[idx])), color);
-					//bee::Engine.DebugRenderer().AddArrow(bee::DebugCategory::All, glm::vec3(x + 0.5f, y + 0.5f, z + 0.5f), glm::vec3(0.0f, 0.0f, 1.0f), VelUV, 0.9f, bee::Colors::Black);
-					break;
-				case PRESSURE:
-					m_colorSchemeObj->getColor("pressure", m_envEditData->m_envView.pressure[idx], color);
-					break;
-				case DEBUG1:
-				{
-					//Currently for realistic view
-					const float allValues = m_envEditData->m_envView.Qw[idx] + m_envEditData->m_envView.Qc[idx] +
-						m_envEditData->m_envView.Qr[idx] + m_envEditData->m_envView.Qs[idx] + m_envEditData->m_envView.Qi[idx];
+                    glm::vec3 color{};
+                    switch (m_viewParamSky)
+                    {
+                    case POTTEMP:
+                    {
+                        //Get temp
+                        const float Tz = float(m_envEditData->m_envView.potTemp[idx]) - 273.15f;
+                        const float T = MForms::potentialTemp(Tz, m_envEditData->m_groundView.P[idxG], m_envEditData->m_envView.pressure[idx]) + 273.15f;
 
-					m_colorSchemeObj->getColor("realistic", allValues, color);
-					if (allValues < 0.0001) continue;
-					break;
-				}
-				case DEBUG2:
-					m_colorSchemeObj->getColor("debugColor", m_envEditData->m_debugArray1[idx], color);
-					break;
-				case DEBUG3:
-					m_colorSchemeObj->getColor("debugColor", m_envEditData->m_debugArray2[idx], color);
-					break;
-				default:
-					break;
-				}
-				
-				m_tracingObj->setVoxelValue(idx, true); // Add voxel to tracer so we can select it
+                        m_colorSchemeObj->getColor("TemperatureSky", T, color);
+                        break;
+                    }
+                    case QV:
+                        m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qv[idx], color);
+                        break;
+                    case QW:
+                        m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qw[idx], color);
+                        break;
+                    case QC:
+                        m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qc[idx], color);
+                        break;
+                    case QR:
+                        m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qr[idx], color);
+                        break;
+                    case QS:
+                        m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qs[idx], color);
+                        break;
+                    case QI:
+                        m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_envView.Qi[idx], color);
+                        break;
+                    case WINDX:
+                    case WINDY:
+                    case WINDZ:
+                        m_colorSchemeObj->getColor("velField", glm::length(glm::vec3(m_envEditData->m_envView.velFieldX[idx], m_envEditData->m_envView.velFieldY[idx], m_envEditData->m_envView.velFieldZ[idx])), color);
+                        //bee::Engine.DebugRenderer().AddArrow(bee::DebugCategory::All, glm::vec3(x + 0.5f, y + 0.5f, z + 0.5f), glm::vec3(0.0f, 0.0f, 1.0f), VelUV, 0.9f, bee::Colors::Black);
+                        break;
+                    case PRESSURE:
+                        m_colorSchemeObj->getColor("pressure", m_envEditData->m_envView.pressure[idx], color);
+                        break;
+                    case DEBUG1:
+                    {
+                        //Currently for realistic view
+                        const float allValues = m_envEditData->m_envView.Qw[idx] + m_envEditData->m_envView.Qc[idx] +
+                            m_envEditData->m_envView.Qr[idx] + m_envEditData->m_envView.Qs[idx] + m_envEditData->m_envView.Qi[idx];
 
-                if (m_wireFrame) CloudHub.CloudRender().shapesGLObj().AddVoxel((glm::vec3(x, y, z) + 0.5f) * m_params.data[0].voxelSize, 0.999f * m_params.data[0].voxelSize, { color, 1.0f });
-				else CloudHub.CloudRender().shapesGLObj().AddFilledVoxel((glm::vec3(x, y, z) + 0.5f) * m_params.data[0].voxelSize, 0.999f * m_params.data[0].voxelSize, { color, 1.0f });
-			}
-		}
-	}
+                        m_colorSchemeObj->getColor("realistic", allValues, color);
+                        if (allValues < 0.0001) continue;
+                        break;
+                    }
+                    case DEBUG2:
+                        m_colorSchemeObj->getColor("debugColor", m_envEditData->m_debugArray1[idx], color);
+                        break;
+                    case DEBUG3:
+                        m_colorSchemeObj->getColor("debugColor", m_envEditData->m_debugArray2[idx], color);
+                        break;
+                    default:
+                        break;
+                    }
+
+                    m_tracingObj->setVoxelValue(i, idx - grid.idxOffset, true); // Add voxel to tracer so we can select it
+
+                    glm::vec3 position = (glm::vec3(x, y, z) + 0.5f) * grid.voxelSize + m_gridMin[i];
+                    if (m_wireFrame) CloudHub.CloudRender().shapesGLObj().AddVoxel(position, 0.999f * grid.voxelSize, { color, 1.0f });
+                    else CloudHub.CloudRender().shapesGLObj().AddFilledVoxel(position, 0.999f * grid.voxelSize, { color, 1.0f });
+                }
+            }
+        }
+    }
 }
 
 void simulationEditor::viewDebugGround() 
 {
     if (!m_viewGround) return;
 
-    for (int z = 0; z < m_params.data[0].sizeZ; z++)
+    // For each grid we need to add voxels
+    for (int i = m_mininumGridVisible; i < m_params.table.grids; i++)
     {
-        for (int x = 0; x < m_params.data[0].sizeX; x++)
+        const gridData& grid = m_params.table.grid[i];
+        // Set min and max z so they correctly account for ghost cells
+        const int gSize = m_showGhostCells && i != 0 ? grid.resDecrease : 0;
+
+        for (int z = gSize; z < grid.sizeZ - gSize; z++)
         {
-            const int idxG = x + z * m_params.data[0].sizeX;
-            const int GHeight = m_envEditData->m_groundHeight[x + z * m_params.data[0].sizeX];
-            glm::vec3 color{};
-            switch (m_viewParamGround)
+            for (int x = gSize; x < grid.sizeX - gSize; x++)
             {
+                const int idxG = grid.indicesGroundCPU[x + z * grid.sizeX] + grid.idxOffsetGround;
+                if (idxG < grid.idxOffsetGround) continue; // Ignore
+                if (m_showGhostCells && hasChild(m_params.table, i) && isInChildOverlap(m_params.table.grid[i + 1], x, z))
+                {
+                    continue; // Dont want to show parents which would otherwise overlap with the ghost cells
+                }
+
+                const int y = m_envEditData->m_groundHeight[idxG];
+
+                glm::vec3 color{};
+                switch (m_viewParamGround)
+                {
                 case 0:
                     m_colorSchemeObj->getColor("TemperatureSky", float(m_envEditData->m_groundView.T[idxG]), color);
                     break;
@@ -1324,15 +1414,17 @@ void simulationEditor::viewDebugGround()
                 case 4:
                     m_colorSchemeObj->getColor("mixingRatio", m_envEditData->m_groundView.Qgi[idxG], color);
                     break;
+                }
+
+                glm::vec3 position = (glm::vec3(x, y, z) + 0.5f) * grid.voxelSize + m_gridMin[i];
+                if (m_wireFrame) CloudHub.CloudRender().shapesGLObj().AddVoxel(position, 0.999f * grid.voxelSize, { color, 1.0f });
+                else CloudHub.CloudRender().shapesGLObj().AddFilledVoxel(position, 0.999f * grid.voxelSize, { color, 1.0f });
+
+                const int idx = grid.indicesCPU[getIdx(grid, x, y, z)];
+                if (idx >= grid.idxOffset) m_tracingObj->setVoxelValue(i, idx, true);  // Add voxel to tracer so we can select it
             }
-
-            if (m_wireFrame) CloudHub.CloudRender().shapesGLObj().AddVoxel((glm::vec3(x, GHeight, z) + 0.5f) * m_params.data[0].voxelSize, 0.999f * m_params.data[0].voxelSize, {color, 1.0f});
-            else CloudHub.CloudRender().shapesGLObj().AddFilledVoxel((glm::vec3(x, GHeight, z) + 0.5f) * m_params.data[0].voxelSize, 0.999f * m_params.data[0].voxelSize, {color, 1.0f});
-
-            m_tracingObj->setVoxelValue(getIdx(m_params.data[0], x, GHeight, z), true);  // Add voxel to tracer so we can select it
         }
     }
-
 }
 
 float simulationEditor::getValueParam(const int i, parameter param) 
@@ -1359,55 +1451,134 @@ float simulationEditor::getValueParam(const int i, parameter param)
     return 0;
 }
 
+void simulationEditor::setGridMins()
+{
+    m_gridMin.clear();
+    float prevVoxSize = 0.0f;
+    glm::vec3 min{ 0.0f, 0.0f, 0.0f };
+    for (int i = 0; i < m_params.table.grids; i++)
+    {
+        // Loop over grid and add each offset of previous grid to it
+        const gridData& grid = m_params.table.grid[i];
+
+        // (Previous minimum, so we can start at 0,0,0 of this grid) + current offset * previous voxelsize which goes together with this offset
+        min = min + glm::vec3(grid.offsetX, 0.0f, grid.offsetZ) * prevVoxSize;
+        prevVoxSize = grid.voxelSize;
+        m_gridMin.push_back(min);
+    }
+}
+
 void simulationEditor::setSliceMinMax(bool fullView)
 {
     // If going to full view, we reset
     if (fullView)
     {
-        m_minViewX = 0;
-        m_minViewY = 0;
-        m_minViewZ = 0;
-        m_maxViewX = m_params.data[0].sizeX;
-        m_maxViewY = m_params.data[0].sizeY;
-        m_maxViewZ = m_params.data[0].sizeZ;
+        for (int i = 0; i < m_params.table.grids; i++)
+        {
+            m_minViewX[i] = 0;
+            m_minViewY[i] = 0;
+            m_minViewZ[i] = 0;
+            m_maxViewX[i] = m_params.table.grid[i].sizeX;
+            m_maxViewY[i] = m_params.table.grid[i].sizeY;
+            m_maxViewZ[i] = m_params.table.grid[i].sizeZ;
+        }
     }
     else
     {
-        // Based on the coordinate, we set our min and max to limit the current coord.
         switch (m_viewSliceCoord)
         {
+        case 0: m_atSliceViewSlice = std::min(m_atSliceViewSlice, m_params.table.grid[m_mininumGridVisible].sizeX - 1); break;
+        case 1: m_atSliceViewSlice = std::min(m_atSliceViewSlice, m_params.table.grid[m_mininumGridVisible].sizeY - 1); break;
+        case 2: m_atSliceViewSlice = std::min(m_atSliceViewSlice, m_params.table.grid[m_mininumGridVisible].sizeZ - 1); break;
+        default: break;
+        }
+
+        int oldSliceIdx = m_atSliceViewSlice;
+        int prevGSize = 0;
+
+        for (int i = m_mininumGridVisible; i < m_params.table.grids; i++)
+        {
+            const gridData& grid = m_params.table.grid[i];
+            bool ghostCell = m_showGhostCells && i != 0;
+            int idxAtNewGrid = 0;
+
+            // Slices will be visible in a particular way that favours the grid with the lowest resolution
+            // A slice with the minimum just being the main grid would look something like this:
+
+            /*
+            ________________                                                       ________________
+            |              |                                                       |              |
+            |              |                                                       |              |
+            |              |------------------                   ------------------|              |
+            |              |        |        |___________________|        |        |              |
+            |              |        |        |    |    |    |    |        |        |              |
+            |______________|________|________|____|____|____|____|________|________|______________|         
+            */
+
+
+            // Based on the coordinate, we set our min and max to limit the current coord.
+            switch (m_viewSliceCoord)
+            {
             case 0:  // Slice X
-                m_atSliceViewSlice = std::min(m_atSliceViewSlice, m_params.data[0].sizeX - 1);
-                m_minViewX = m_atSliceViewSlice;
-                m_maxViewX = m_atSliceViewSlice + 1;
+            {
+                // First we find the related index at the axis. We do this by first making sure the idx is within reach
+                int offset = i == m_mininumGridVisible ? 0 : grid.offsetX;
+                int resDec = i == m_mininumGridVisible ? 1 : grid.resDecrease;
+                int minGridIdx = offset + int(!ghostCell); // If no ghost cell, the minimum goes up due to parent taking its place
+                int maxGridIdx = minGridIdx + (grid.sizeX / resDec) - int(!ghostCell); // If no ghost cell, max goes down by 1
+                if (oldSliceIdx >= minGridIdx || oldSliceIdx < maxGridIdx) idxAtNewGrid = (oldSliceIdx - offset) * resDec;
+                else idxAtNewGrid = -1;
+                oldSliceIdx = idxAtNewGrid;
 
-                m_minViewY = 0;
-                m_minViewZ = 0;
-                m_maxViewY = m_params.data[0].sizeY;
-                m_maxViewZ = m_params.data[0].sizeZ;
+                m_minViewX[i] = idxAtNewGrid;
+                m_maxViewX[i] = idxAtNewGrid + 1;
+
+                m_minViewY[i] = 0;
+                m_minViewZ[i] = 0;
+                m_maxViewY[i] = idxAtNewGrid < 0 ? 0 : grid.sizeY;
+                m_maxViewZ[i] = idxAtNewGrid < 0 ? 0 : grid.sizeZ;
                 break;
+            }
             case 1:  // Slice Y
-                m_atSliceViewSlice = std::min(m_atSliceViewSlice, m_params.data[0].sizeY - 1);
-                m_minViewY = m_atSliceViewSlice;
-                m_maxViewY = m_atSliceViewSlice + 1;
+            {
+                // First we find the related index at the axis. We do this by first making sure the idx is within reach
+                int resDec = i == m_mininumGridVisible ? 1 : grid.resDecrease;
+                int maxGridIdx = grid.sizeY / resDec;
+                if (oldSliceIdx < maxGridIdx) idxAtNewGrid = oldSliceIdx * resDec;
+                else idxAtNewGrid = -1;
+                oldSliceIdx = idxAtNewGrid;
 
-                m_minViewX = 0;
-                m_minViewZ = 0;
-                m_maxViewX = m_params.data[0].sizeX;
-                m_maxViewZ = m_params.data[0].sizeZ;
+                m_minViewY[i] = idxAtNewGrid;
+                m_maxViewY[i] = idxAtNewGrid + 1;
+
+                m_minViewX[i] = 0;
+                m_minViewZ[i] = 0;
+                m_maxViewX[i] = idxAtNewGrid < 0 ? 0 : grid.sizeX;
+                m_maxViewZ[i] = idxAtNewGrid < 0 ? 0 : grid.sizeZ;
                 break;
+            }
             case 2:  // Slice Z
-                m_atSliceViewSlice = std::min(m_atSliceViewSlice, m_params.data[0].sizeZ - 1);
-                m_minViewZ = m_atSliceViewSlice;
-                m_maxViewZ = m_atSliceViewSlice + 1;
+            {
+                // First we find the related index at the axis. We do this by first making sure the idx is within reach
+                int offset = i == m_mininumGridVisible ? 0 : grid.offsetZ;
+                int resDec = i == m_mininumGridVisible ? 1 : grid.resDecrease;
+                int minGridIdx = offset + int(!ghostCell); // If no ghost cell, the minimum goes up due to parent taking its place
+                int maxGridIdx = minGridIdx + (grid.sizeZ / resDec) - int(!ghostCell); // If no ghost cell, max goes down by 1
+                if (oldSliceIdx >= minGridIdx || oldSliceIdx < maxGridIdx) idxAtNewGrid = (oldSliceIdx - offset) * resDec;
+                else idxAtNewGrid = -1;
+                oldSliceIdx = idxAtNewGrid;
 
-                m_minViewX = 0;
-                m_minViewY = 0;
-                m_maxViewX = m_params.data[0].sizeX;
-                m_maxViewY = m_params.data[0].sizeY;
+                m_minViewZ[i] = idxAtNewGrid;
+                m_maxViewZ[i] = idxAtNewGrid + 1;
+
+                m_minViewX[i] = 0;
+                m_minViewY[i] = 0;
+                m_maxViewX[i] = idxAtNewGrid < 0 ? 0 : grid.sizeX;
+                m_maxViewY[i] = idxAtNewGrid < 0 ? 0 : grid.sizeY;
                 break;
-            default:
-                break;
+            }
+            default: break;
+            }
         }
     }
 }

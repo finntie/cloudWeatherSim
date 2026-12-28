@@ -26,8 +26,10 @@ static float lerpEnvValue(const float H1, const float H2, const float HC, const 
 	return V1 + t * (V2 - V1);
 }
 
-void readTable::initEnvironment(simParams p)
+void readTable::initEnvironment(const gridTable& p, int level)
 {
+	const gridData& grid = p.grid[level];
+	bool hasChild = level < p.grids - 1;
 
 	std::vector<int> indices;
 	std::vector<float> potTempSmall;
@@ -35,51 +37,50 @@ void readTable::initEnvironment(simParams p)
 	std::vector<glm::vec3> velField;
 	std::vector<float> Qv;
 
-	indices.resize(p.data[0].sizeY);
-	potTempSmall.resize(p.data[0].sizeY);
-	potTemp.resize(p.data[0].size);
-	velField.resize(p.data[0].size);
-	Qv.resize(p.data[0].size);
+	indices.resize(grid.sizeY);
+	potTempSmall.resize(grid.sizeY);
+	potTemp.resize(grid.size);
+	velField.resize(grid.size);
+	Qv.resize(grid.size);
 
 	std::vector<float> groundTemp;
-	std::vector<float>  groundPressure;
-	std::vector<float>  pressures;
-	std::vector<float>  pressuresSmall;
+	std::vector<float> groundPressure;
+	std::vector<float> pressures;
+	std::vector<float> pressuresSmall;
 
-	groundTemp.resize(p.data[0].sizeGround);
-	groundPressure.resize(p.data[0].sizeGround);
-	pressures.resize(p.data[0].size);
-	pressuresSmall.resize(p.data[0].sizeY);
+	groundTemp.resize(grid.sizeGround);
+	groundPressure.resize(grid.sizeGround);
+	pressures.resize(grid.size);
+	pressuresSmall.resize(grid.sizeY);
 
-	int j = 0;
-	for (float y = 0; y < p.data[0].sizeY * p.data[0].voxelSize; y += p.data[0].voxelSize)
+	for (int j = 0; j < grid.sizeY; j++)
 	{
+		const float y = j * grid.voxelSize;
 		const float H0 = skewTData.data.altitude[0];
-		int i = getIndexAtHeight(y + H0);
-		int Pi = i == 0 ? 0 : i - 1;
+		const int i = getIndexAtHeight(y + H0);
+		const int Pi = i == 0 ? 0 : i - 1;
 		pressuresSmall[j] = lerpEnvValue(skewTData.data.altitude[Pi] - H0, skewTData.data.altitude[i] - H0, y, skewTData.data.pressure[Pi], skewTData.data.pressure[i]);
 		potTempSmall[j] = lerpEnvValue(skewTData.data.altitude[Pi] - H0, skewTData.data.altitude[i] - H0, y, skewTData.data.temperature[Pi], skewTData.data.temperature[i]);
 		//potTempSmall[j] = skewTData.data.temperature[i];
 		indices[j] = i;
-		j++;
 	}
 
-	MForms::getPotentialTempArray(potTempSmall.data(), skewTData.data.pressure[0], pressuresSmall.data(), potTempSmall.data(), p.data[0].sizeY);
+	MForms::getPotentialTempArray(potTempSmall.data(), skewTData.data.pressure[0], pressuresSmall.data(), potTempSmall.data(), grid.sizeY);
 	//Duplicate across x and z direction
-	for (int z = 0; z < p.data[0].sizeZ; z++)
+	for (int z = 0; z < grid.sizeZ; z++)
 	{
-		for (int i = 0; i < p.data[0].sizeY; i++)
+		for (int i = 0; i < grid.sizeY; i++)
 		{
-			for (int x = 0; x < p.data[0].sizeX; x++)
+			for (int x = 0; x < grid.sizeX; x++)
 			{
-				const int idx = getIdx(p.data[0], x, i, z);
-				potTemp[idx] = static_cast<float>(potTempSmall[i] + 273.15f);
+				int idx = grid.indicesCPU[getIdx(grid, x, i, z)];
+				if (idx >= 0) potTemp[idx] = static_cast<float>(potTempSmall[i] + 273.15f);
 			}
 		}
 	}
 
 	//Converting 2D into 1D: 90degrees = -1, 270 degrees = 1
-	for (int i = 0; i < p.data[0].sizeY; i++)
+	for (int i = 0; i < grid.sizeY; i++)
 	{
 		const float H0 = skewTData.data.altitude[0];
 		const int idx = indices[i];
@@ -92,17 +93,18 @@ void readTable::initEnvironment(simParams p)
 		float velFieldValueZ = std::cos((skewTData.data.windDir[idx] - 180.0f) * partPI) * skewTData.data.windSpeed[idx];
 		const float prevVelFieldValueZ = std::cos((skewTData.data.windDir[Pidx] - 180.0f) * partPI) * skewTData.data.windSpeed[Pidx];
 		// Now lerp
-		velFieldValueX = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.data[0].voxelSize, prevVelFieldValueX, velFieldValueX);
-		velFieldValueZ = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.data[0].voxelSize, prevVelFieldValueZ, velFieldValueZ);
+		velFieldValueX = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * grid.voxelSize, prevVelFieldValueX, velFieldValueX);
+		velFieldValueZ = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * grid.voxelSize, prevVelFieldValueZ, velFieldValueZ);
 
-		const float psValue = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.data[0].voxelSize, pressuresSmall[Pi], pressuresSmall[i]);
-		const float QvValue = MForms::ws(lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * p.data[0].voxelSize,
+		const float psValue = lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * grid.voxelSize, pressuresSmall[Pi], pressuresSmall[i]);
+		const float QvValue = MForms::ws(lerpEnvValue(skewTData.data.altitude[Pidx] - H0, skewTData.data.altitude[idx] - H0, i * grid.voxelSize,
 			skewTData.data.dewPoint[Pidx], skewTData.data.dewPoint[idx]), psValue);
-		for (int z = 0; z < p.data[0].sizeZ; z++)
+		for (int z = 0; z < grid.sizeZ; z++)
 		{
-			for (int x = 0; x < p.data[0].sizeX; x++)
+			for (int x = 0; x < grid.sizeX; x++)
 			{
-				const int idxFull = getIdx(p.data[0], x, i, z);
+				int idxFull = grid.indicesCPU[getIdx(grid, x, i, z)];
+				if (idxFull < 0) continue;
 				velField[idxFull] = { velFieldValueX, 0, velFieldValueZ };
 				Qv[idxFull] = QvValue;
 				pressures[idxFull] = psValue;
@@ -111,34 +113,43 @@ void readTable::initEnvironment(simParams p)
 	}
 
 	//Convert velfield into MAC-grid - TODO: could be done in loop above if loop was counting down.
-	for (int z = 0; z < p.data[0].sizeZ; z++)
+	for (int z = 0; z < grid.sizeZ; z++)
 	{
-		for (int y = 0; y < p.data[0].sizeY; y++)
+		for (int y = 0; y < grid.sizeY; y++)
 		{
-			for (int x = 0; x < p.data[0].sizeX; x++)
+			for (int x = 0; x < grid.sizeX; x++)
 			{
-				const int Nx = x + 1 >= p.data[0].sizeX ? x : x + 1;
-				const int Ny = y + 1 >= p.data[0].sizeY ? y : y + 1;
-				const int Nz = z + 1 >= p.data[0].sizeZ ? z : z + 1;
-				const int idx = getIdx(p.data[0], x, y, z);
+				// Check next coordinates, if out of grid or inside child, use current idx
+				const int Nx = x == grid.sizeX - 1 ? x : x + 1;
+				const int Ny = y == grid.sizeY - 1 ? y : y + 1;
+				const int Nz = z == grid.sizeZ - 1 ? z : z + 1;
+				int idx = 0, idxX = 0, idxY = 0, idxZ = 0;
+				idx = grid.indicesCPU[getIdx(grid, x, y, z)];
+				if (idx < 0) continue;
 
+				idxX = grid.indicesCPU[getIdx(grid, Nx, y, z)];
+				idxY = grid.indicesCPU[getIdx(grid, x, Ny, z)];
+				idxZ = grid.indicesCPU[getIdx(grid, x, y, Nz)];
+				// Safety check
+				if (idxX < 0) idxX = 0;
+				if (idxY < 0) idxY = 0;
+				if (idxZ < 0) idxZ = 0;
 
-				velField[idx] = { (velField[idx].x + velField[getIdx(p.data[0], Nx, y, z)].x) / 2.0f,
-					(velField[idx].y + velField[getIdx(p.data[0], x, Ny, z)].y) / 2.0f,
-					(velField[idx].z + velField[getIdx(p.data[0], x, y, Nz)].z) / 2.0f };
+				velField[idx] = { (velField[idx].x + velField[idxX].x) / 2.0f,
+					(velField[idx].y + velField[idxY].y) / 2.0f,
+					(velField[idx].z + velField[idxZ].z) / 2.0f };
 			}
 		}
 	}
 
 
-	for (int i = 0; i < p.data[0].sizeGround; i++)
+	for (int i = 0; i < grid.sizeGround; i++)
 	{
 		groundTemp[i] = skewTData.data.temperature[0] + 273.15f;
 		groundPressure[i] = skewTData.data.pressure[0];
 	}
 
-	// TODO: environment cuh hookup
-    CloudHub.CloudSim().Environment().init(potTemp.data(), velField.data(), Qv.data(), groundTemp.data(), groundPressure.data(), pressures.data(), pressuresSmall.data());
+    CloudHub.CloudSim().Environment().init(level, potTemp.data(), velField.data(), Qv.data(), groundTemp.data(), groundPressure.data(), pressures.data(), pressuresSmall.data());
 }
  
 

@@ -63,6 +63,12 @@ This includes the following GPUs
 - QUADRO RTX series
 - NVIDIA RTX series
 
+The following GPUs are tested
+| NVIDIA GPU | Status |
+|---|---|
+| GeForce RTX 5070 | Tested |
+| NVIDIA RTX 2000 Ada laptop | Tested with Intel UHD iGPU also present, simulation runs on NVIDIA GPU|
+
 If not sure if your GPU is includes, compare it on the NVIDIA site:
 https://developer.nvidia.com/cuda/gpus (compute capability 12.0 = 120)
 

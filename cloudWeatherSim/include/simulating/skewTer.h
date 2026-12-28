@@ -25,12 +25,12 @@ public:
 
 
 		//Initialize the struct. If used, own pointers can be deleted afterwards.
-		void init(const int _size, float* T, float* D, float* Ps, int height = 0)
+		void init(const int biggestSizeY, float* T, float* D, float* Ps, int height = 0)
 		{
-			temps.assign(T, T + _size);
-			dewPoints.assign(D, D + _size);
-			pressures.assign(Ps, Ps + _size);
-			size = _size;
+			temps.assign(T, T + biggestSizeY);
+			dewPoints.assign(D, D + biggestSizeY);
+			pressures.assign(Ps, Ps + biggestSizeY);
+			size = biggestSizeY;
 			heightPos = height;
 		}
 		std::vector<float> temps;
@@ -49,7 +49,7 @@ public:
 	void setVariable(skewTInfo::skewTParam param, const int index, const float value);
 	void setArray(skewTInfo::skewTParam param, const float* input);
 	void setStartHeight(const int height);
-	void setAllArrays(float* T, float* D, float* Ps);
+	void setAllArrays(int newHeight, float* T, float* D, float* Ps);
 	DrawImage* getSkewTImage() { return skewTImage; };
 
 	//How skewed is the SkewT

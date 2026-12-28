@@ -60,7 +60,7 @@ public:
 
 	void readDWDFile(const char* file);
 
-	void initEnvironment(simParams params);
+	void initEnvironment(const gridTable& params, int level);
 
 	int getIndexAtHeight(float height);
 	

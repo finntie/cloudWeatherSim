@@ -76,14 +76,14 @@ void initConstants(const float* invViewMatrix, size_t sizeViewMat, glm::vec3 _gr
     hipMemcpyToSymbolAsync(HIP_SYMBOL(gridMax), &_gridMax, sizeof(glm::vec3), 0, hipMemcpyHostToDevice, static_cast<hipStream_t>(getStream()));
 }
 
-void fillSDF(glm::ivec3 gridSize, float* parameter, float densityTreshold, void* textureStorage, float* SDFClosestDist, int* SDFClosestTarget, dim3* gridDim, dim3* blockDim, void* stream)
+void fillSDF(glm::ivec3 gridSize, float* parameter, float densityTreshold, void* textureStorage, float* SDFClosestDist, int* SDFClosestTarget, dim3 gridDim, dim3 blockDim, void* stream)
 {
     // Fill Signed Distance Field using Jump Flood Algorithm
-    const float invBlockSpreadDepthHost = 1.0f / (float((*gridDim).z) / float(gridSize.z));
+    const float invBlockSpreadDepthHost = 1.0f / (float((gridDim).z) / float(gridSize.z));
     int3 size = make_int3(gridSize.x, gridSize.y, gridSize.z);
 
     // Initialize the seeds (current indices) making sure that at a target the index is correctly set.
-    initJFASeeds<<<*gridDim, *blockDim, 0, static_cast<hipStream_t>(stream)>>>(size,
+    initJFASeeds<<<gridDim, blockDim, 0, static_cast<hipStream_t>(stream)>>>(size,
                                                                               parameter,
                                                                               densityTreshold,
                                                                               SDFClosestDist,
@@ -103,7 +103,7 @@ void fillSDF(glm::ivec3 gridSize, float* parameter, float densityTreshold, void*
         offset.y = int(ceilf(float(offset.y) / 2.0f));
         offset.z = int(ceilf(float(offset.z) / 2.0f));
 
-        JFA<<<*gridDim, *blockDim, 0, static_cast<hipStream_t>(stream)>>>(size,
+        JFA<<<gridDim, blockDim, 0, static_cast<hipStream_t>(stream)>>>(size,
                                                                          parameter,
                                                                          densityTreshold,
                                                                          SDFClosestDist,
@@ -551,7 +551,7 @@ __global__ void renderEnvironmentCUDAGPU(unsigned int* dOutput,
         float lightDensity = 0.0f;
         geoPos = geoPos + lightDir * geoLt;
         if (geoLt < 1e33f)
-            lightDensity = lightMarch(geoPos, lightDir, data, p.data[0].voxelSize * 0.5f, heightOffset, make_int2(width, height), p.data[0].voxelSize);
+            lightDensity = lightMarch(geoPos, lightDir, data, p.table.grid[0].voxelSize * 0.5f, heightOffset, make_int2(width, height), p.table.grid[0].voxelSize);
         const float lightTransmittance = exp(-lightDensity);
 
         uchar4 output = data.colorInformationTexture != 0 ? tex2D<uchar4>(toTexObj(data.colorInformationTexture), x, y) : make_uchar4(0,0,0,0);
@@ -627,9 +627,9 @@ __global__ void renderEnvironmentCUDAGPU(unsigned int* dOutput,
 
         float lightIntensity = 0.0f;
 
-        const float nearStepSize = 0.1f * p.data[0].voxelSize;
-        const float farStepSize = 0.25f * p.data[0].voxelSize;
-        const float stepAdjustmentDistance = distance(make_float3(0, 0, 0), make_float3(p.data[0].sizeX, p.data[0].sizeY, p.data[0].sizeZ) * p.data[0].voxelSize);
+        const float nearStepSize = 0.1f * p.table.grid[0].voxelSize;
+        const float farStepSize = 0.25f * p.table.grid[0].voxelSize;
+        const float stepAdjustmentDistance = distance(make_float3(0, 0, 0), make_float3(p.table.grid[0].sizeX, p.table.grid[0].sizeY, p.table.grid[0].sizeZ) * p.table.grid[0].voxelSize);
         const float startT = t;
 
 
@@ -641,7 +641,7 @@ __global__ void renderEnvironmentCUDAGPU(unsigned int* dOutput,
             {
                 // Check if lightmarch will even hit the grid
                 const float3 geoPos = mainR.O + mainR.D * geometryDepth;
-                float lightDensity = lightMarch(geoPos, lightDir, data, p.data[0].voxelSize * 0.5f, heightOffset, make_int2(width, height), p.data[0].voxelSize);
+                float lightDensity = lightMarch(geoPos, lightDir, data, p.table.grid[0].voxelSize * 0.5f, heightOffset, make_int2(width, height), p.table.grid[0].voxelSize);
                 const float lightTransmittance = exp(-lightDensity);
 
                 uchar4 output = data.colorInformationTexture != 0 ? tex2D<uchar4>(toTexObj(data.colorInformationTexture), x, y) : make_uchar4(0,0,0,0);
@@ -661,21 +661,21 @@ __global__ void renderEnvironmentCUDAGPU(unsigned int* dOutput,
             float stepSize = (nearStepSize +
                               ((farStepSize * (t - startT)) / stepAdjustmentDistance) * data.settings.rayRandomOffset * 25.0f);
             // Already compute distance to closest cloud
-            float distanceFieldValueQw = tex3D<float>(toTexObj(data.SDFTextureQw), normPos.x, normPos.y, normPos.z) * p.data[0].voxelSize;
-            float distanceFieldValueQr = tex3D<float>(toTexObj(data.SDFTextureQr), normPos.x, normPos.y, normPos.z) * p.data[0].voxelSize;
-            float distanceFieldValueQs = tex3D<float>(toTexObj(data.SDFTextureQs), normPos.x, normPos.y, normPos.z) * p.data[0].voxelSize;
+            float distanceFieldValueQw = tex3D<float>(toTexObj(data.SDFTextureQw), normPos.x, normPos.y, normPos.z) * p.table.grid[0].voxelSize;
+            float distanceFieldValueQr = tex3D<float>(toTexObj(data.SDFTextureQr), normPos.x, normPos.y, normPos.z) * p.table.grid[0].voxelSize;
+            float distanceFieldValueQs = tex3D<float>(toTexObj(data.SDFTextureQs), normPos.x, normPos.y, normPos.z) * p.table.grid[0].voxelSize;
 
             // Randomize stepsize
             rSeed = randomHash(unsigned(pos.x), unsigned(pos.y), unsigned(pos.z), rSeed);
             const float uniformRand = (rSeed & 0xFFFF) / 65535.0f;
             stepSize += (uniformRand - 0.5f) * data.settings.rayRandomOffset * stepSize * 0.5f;
             // Increase stepsize for less important mixing ratios
-            stepSize += distanceFieldValueQw > 1.0f * p.data[0].voxelSize ? 0.25f * p.data[0].voxelSize : 0.0f;
+            stepSize += distanceFieldValueQw > 1.0f * p.table.grid[0].voxelSize ? 0.25f * p.table.grid[0].voxelSize : 0.0f;
 
             // Start of Marching
-            float cloudCoverage = distanceFieldValueQw < 1.0f * p.data[0].voxelSize ? calculateCloudCoverage(pos, data) : 0.0f;
-            float rainCoverage = distanceFieldValueQr < 1.0f * p.data[0].voxelSize ? calculateRainCoverage(pos, data) : 0.0f;
-            float snowCoverage = distanceFieldValueQs < 1.0f * p.data[0].voxelSize? calculateSnowCoverage(pos, data) : 0.0f;
+            float cloudCoverage = distanceFieldValueQw < 1.0f * p.table.grid[0].voxelSize ? calculateCloudCoverage(pos, data) : 0.0f;
+            float rainCoverage = distanceFieldValueQr < 1.0f * p.table.grid[0].voxelSize ? calculateRainCoverage(pos, data) : 0.0f;
+            float snowCoverage = distanceFieldValueQs < 1.0f * p.table.grid[0].voxelSize? calculateSnowCoverage(pos, data) : 0.0f;
 
             const float airDensity = 1.0f; // TODO: to be passed as variable or use hydrostatic calculation.
 
@@ -716,7 +716,7 @@ __global__ void renderEnvironmentCUDAGPU(unsigned int* dOutput,
                 weightedSum = w;
 
                 // At every step also march a ray towards the light source (sun) to check how much density is in between.
-                const float lightDirMarchDensity = lightMarch(pos, lightDir, data, stepSize, heightOffset, make_int2(width, height), p.data[0].voxelSize);
+                const float lightDirMarchDensity = lightMarch(pos, lightDir, data, stepSize, heightOffset, make_int2(width, height), p.table.grid[0].voxelSize);
                 // To gain transmittance we use exponent which corrolates with Beer's law
                 const float lightTransmittance = expf(-lightDirMarchDensity);
 
@@ -787,9 +787,9 @@ __global__ void renderEnvironmentCUDAGPU(unsigned int* dOutput,
             // We loop until distance to nearest cloud becomes too small and start normal stepping again
             while (!isOutside(pos.x, pos.y, pos.z))
             {
-                distanceFieldValueQw = fmaxf(tex3D<float>(toTexObj(data.SDFTextureQw), normPos.x, normPos.y, normPos.z) - 0.75f, 0.0f) * p.data[0].voxelSize;
-                distanceFieldValueQr = fmaxf(tex3D<float>(toTexObj(data.SDFTextureQr), normPos.x, normPos.y, normPos.z) - 0.75f, 0.0f) * p.data[0].voxelSize;
-                distanceFieldValueQs = fmaxf(tex3D<float>(toTexObj(data.SDFTextureQs), normPos.x, normPos.y, normPos.z) - 0.75f, 0.0f) * p.data[0].voxelSize;
+                distanceFieldValueQw = fmaxf(tex3D<float>(toTexObj(data.SDFTextureQw), normPos.x, normPos.y, normPos.z) - 0.75f, 0.0f) * p.table.grid[0].voxelSize;
+                distanceFieldValueQr = fmaxf(tex3D<float>(toTexObj(data.SDFTextureQr), normPos.x, normPos.y, normPos.z) - 0.75f, 0.0f) * p.table.grid[0].voxelSize;
+                distanceFieldValueQs = fmaxf(tex3D<float>(toTexObj(data.SDFTextureQs), normPos.x, normPos.y, normPos.z) - 0.75f, 0.0f) * p.table.grid[0].voxelSize;
                 const float closest = fminf(fminf(distanceFieldValueQw, distanceFieldValueQr), distanceFieldValueQs);
 
                 if (closest <= 1.0f) break;
@@ -840,7 +840,7 @@ __global__ void renderEnvironmentCUDAGPU(unsigned int* dOutput,
             geoPos = geoPos + lightDir * geoLt;
             if (geoLt < 1e33f)
                 lightDensity =
-                    lightMarch(geoPos, lightDir, data, p.data[0].voxelSize * 0.5f, heightOffset, make_int2(width, height), p.data[0].voxelSize);
+                    lightMarch(geoPos, lightDir, data, p.table.grid[0].voxelSize * 0.5f, heightOffset, make_int2(width, height), p.table.grid[0].voxelSize);
             const float lightTransmittance = exp(-lightDensity);
 
             uchar4 output = tex2D<uchar4>(toTexObj(data.colorInformationTexture), x, y);

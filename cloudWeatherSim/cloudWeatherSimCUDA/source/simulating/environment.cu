@@ -28,11 +28,6 @@
 #include "msvc_defines.h"
 #include <hip/hip_runtime.h>
 
-// Grid and Block size based on size of simulation
-// Set default to 16, but increase based on threads available. 
-dim3 m_gridDim = { 16, 16, 16 };
-dim3 m_blockDim = { 2, 2, 2 };
-
 hipStream_t simStream;
 
 environmentGPU::environmentGPU(const simParams& params) : m_params(params)
@@ -43,7 +38,7 @@ environmentGPU::environmentGPU(const simParams& params) : m_params(params)
 	hipStreamCreateWithPriority(&simStream, hipStreamNonBlocking, greatestPriority);
 	hipError_t err = hipGetLastError();
 	if (err != hipSuccess) {
-		std::cerr << "error: " << hipGetErrorString(err) << std::endl;
+		std::cerr << "error: environment.cu environmentGPU(): " << hipGetErrorString(err) << std::endl;
 		assert(false);
 	}
 }
@@ -65,169 +60,226 @@ void environmentGPU::allocateData()
 	hipDeviceSynchronize();
 
 	// Set block and grid dimension based on GPU specs.
-	getGridBlockDimsMultRes(const_cast<simParams&>(m_params), m_gridDim, m_blockDim);
-	//getGridBlockDims(m_params.data[0], m_gridDim, m_blockDim);
+	getGridBlockDimsMultRes(const_cast<simParams&>(m_params));
+	// Also some for when we want to include ghost cells.
+	simParams tempNoGhostsLaunch;
+	memcpy(&tempNoGhostsLaunch, &m_params, sizeof(simParams));
+	getGridBlockDimsMultRes(tempNoGhostsLaunch, false);
+	memcpy(m_launchDimGhost, tempNoGhostsLaunch.dataLaunch, MAXGRIDRESOLUTIONS * sizeof(launchDims));
+	memcpy(m_launchDimGhostGround, tempNoGhostsLaunch.dataLaunchGround, MAXGRIDRESOLUTIONS * sizeof(launchDims));
+
+	//getGridBlockDims(m_params.table, 0, m_gridDim, m_blockDim);
 
 	hipDeviceProp_t prop;
 	hipGetDeviceProperties(&prop, 0);
-	unsigned int totalThreadsPerBlock = prop.maxThreadsPerBlock / 4; // Use smaller threads so we have more leeway
+	unsigned int totalThreadsPerBlock = prop.maxThreadsPerBlock / 2; // Use smaller threads so we have more leeway
 	unsigned int totalBlocksPerGrid = prop.maxBlocksPerMultiProcessor * prop.multiProcessorCount;
 	unsigned int totalRegsPerThread = prop.regsPerBlock / totalThreadsPerBlock;
 
-	canFillAll = unsigned(m_params.data[0].sizeZ) <= m_gridDim.z;
 	// Fill info
-	const float _invBlockSpreadDepth = 1.0f / (float(m_gridDim.z) / float(m_params.data[0].sizeZ));
-	setConstantsCudaMath(_invBlockSpreadDepth, simStream);
-	setConstantsMicroPhys(_invBlockSpreadDepth, simStream);
-	setConstantsKernelSky(0.0f, 0.0f, _invBlockSpreadDepth, simStream);
+	setConstantsKernelSky(0.0f, 0.0f, simStream);
 	simKernelInfo.neighbourData = m_neighbourData;
 
 	printf("[%sSim info%s] ", "\033[32m", "\033[0m");
-	printf("Simulation size x: %i, y: %i, z: %i\n", m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ);
+	printf("Simulation Grid Info:\n");
 
 	printf("[%sSim info%s] ", "\033[32m", "\033[0m");
-	printf("Max Blocks: %i, Max Threads / 4: %i, Max Register Per Thread: %i\n", totalBlocksPerGrid, totalThreadsPerBlock, totalRegsPerThread);
-
-	printf("[%sSim info%s] ", "\033[32m", "\033[0m");
-	printf("Block Dimension x: %i y: %i\n", m_blockDim.x, m_blockDim.y);
-
-	printf("[%sSim info%s] ", "\033[32m", "\033[0m");
-	printf("Blocks on x axis: %i, Blocks on y axis: %i, Blocks on z axis: %i\n", m_gridDim.x, m_gridDim.y, m_gridDim.z);
+	printf("Max Blocks: %i, Max Threads / 2: %i, Max Register Per Thread: %i\n", totalBlocksPerGrid, totalThreadsPerBlock, totalRegsPerThread);
 
 	printf("[%sSim info%s] ", "\033[32m", "\033[0m");
 	printf("GPU: %s\n", prop.name);
 
+	printf("\n");
+
+	for (int i = 0; i < m_params.table.grids; i++)
+	{
+		std::string name = "Main Grid: \n";
+		if (i != 0) name = "Grid " + std::to_string(i) + "\n";
+
+		printf("[%sSim info%s] ", "\033[32m", "\033[0m");
+		printf(name.c_str());
+
+		printf("[%sSim info%s] ", "\033[32m", "\033[0m");
+		printf("Simulation size x: %i, y: %i, z: %i\n", m_params.table.grid[i].sizeX, m_params.table.grid[i].sizeY, m_params.table.grid[i].sizeZ);
 
 
-	// Malloc space for the pointers
-	// Current allocated space:
-	//const int totalAllocatedSpace = ((26 * m_params.data[0].size) + (11 * m_params.data[0].sizeGround) + (7 * m_params.data[0].sizeY) + 5) * sizeof(float);
+		printf("[%sSim info%s] ", "\033[32m", "\033[0m");
+		printf("Block Dimension x: %i y: %i\n", m_params.dataLaunch[i].blockDimX, m_params.dataLaunch[i].blockDimY);
+
+		printf("[%sSim info%s] ", "\033[32m", "\033[0m");
+		printf("Blocks on x axis: %i, Blocks on y axis: %i, Blocks on z axis: %i\n", m_params.dataLaunch[i].gridDimX, m_params.dataLaunch[i].gridDimY, m_params.dataLaunch[i].gridDimZ);
+
+		printf("\n");
+	}
 
 	size_t freeMem, totalMem;
 	hipMemGetInfo(&freeMem, &totalMem);
 
+	// Prepare parameter GPU index, has to happen before calling any kernels
+	for (int i = 0; i < m_params.table.grids; i++)
+	{
+		size_t skySize = m_params.table.grid[i].sizeX * m_params.table.grid[i].sizeY * m_params.table.grid[i].sizeZ;
+		size_t groundSize = m_params.table.grid[i].sizeX * m_params.table.grid[i].sizeZ;
+		hipMalloc((void**)&m_params.table.grid[i].indices, skySize * sizeof(int));
+		hipMalloc((void**)&m_params.table.grid[i].indicesGround, groundSize * sizeof(int));
+		hipMemsetAsync(m_params.table.grid[i].indices, 0, skySize, simStream);
+		hipMemsetAsync(m_params.table.grid[i].indicesGround, 0, groundSize, simStream);
+	}
+	// Fill the indices
+	multiGridKernelLauncher(setSimGridIndices, 0);
+
+	// Debug
+	//for (int i = 0; i < m_params.table.grids; i++)
+	//{
+	//	dim3 gridDim = dim3(m_params.dataLaunchGround[i].gridDimX, m_params.dataLaunchGround[i].gridDimY, m_params.dataLaunchGround[i].gridDimZ);
+	//	dim3 blockDim = dim3(m_params.dataLaunchGround[i].blockDimX, m_params.dataLaunchGround[i].blockDimY, m_params.dataLaunchGround[i].blockDimZ);
+	// INCORECCT SHOULD USE MANUAL PRINT
+	//	debugPrintArrayI<<<gridDim, blockDim, 0, simStream>>>(m_params.table, i, m_params.table.grid[i].indicesGround, true);
+	//}
+
+	// Malloc space for the pointers
+	// Current allocated space:
+	//const int totalAllocatedSpace = ((26 * m_params.table.grid[0].size) + (11 * m_params.table.grid[0].sizeGround) + (7 * m_params.table.grid[0].sizeY) + 5) * sizeof(float);
+
+	hipError_t err = hipGetLastError();
+	if (err != hipSuccess)
+	{
+		std::cerr << "error environment.cu allocateData() : " << hipGetErrorString(err) << std::endl;
+		assert(false);
+	}
+
+
 	// Environment Values
-	hipMalloc((void**)&m_envGrid.Qv, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_envGrid.Qw, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_envGrid.Qc, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_envGrid.Qr, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_envGrid.Qs, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_envGrid.Qi, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_envGrid.potTemp, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_envGrid.velfieldX, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_envGrid.velfieldY, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_envGrid.velfieldZ, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_envGrid.pressure, m_params.data[0].size * sizeof(float));
+	hipMalloc((void**)&m_envGrid.Qv, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_envGrid.Qw, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_envGrid.Qc, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_envGrid.Qr, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_envGrid.Qs, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_envGrid.Qi, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_envGrid.potTemp, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_envGrid.velfieldX, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_envGrid.velfieldY, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_envGrid.velfieldZ, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_envGrid.pressure, m_params.table.totalSize * sizeof(float));
 
 	// Middle-Man Buffer 
-	hipMalloc((void**)&m_middleManBuffer.Qv, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_middleManBuffer.Qw, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_middleManBuffer.Qc, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_middleManBuffer.Qr, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_middleManBuffer.Qs, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_middleManBuffer.Qi, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_middleManBuffer.potTemp, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_middleManBuffer.velfieldX, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_middleManBuffer.velfieldY, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_middleManBuffer.velfieldZ, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_middleManBuffer.pressure, m_params.data[0].size * sizeof(float));
+	hipMalloc((void**)&m_middleManBuffer.Qv, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_middleManBuffer.Qw, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_middleManBuffer.Qc, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_middleManBuffer.Qr, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_middleManBuffer.Qs, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_middleManBuffer.Qi, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_middleManBuffer.potTemp, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_middleManBuffer.velfieldX, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_middleManBuffer.velfieldY, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_middleManBuffer.velfieldZ, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_middleManBuffer.pressure, m_params.table.totalSize * sizeof(float));
 
 
 	// Ground values
-	hipMalloc((void**)&m_groundGrid.Qrs, m_params.data[0].sizeGround * sizeof(float));
-	hipMalloc((void**)&m_groundGrid.Qgr, m_params.data[0].sizeGround * sizeof(float));
-	hipMalloc((void**)&m_groundGrid.Qgs, m_params.data[0].sizeGround * sizeof(float));
-	hipMalloc((void**)&m_groundGrid.Qgi, m_params.data[0].sizeGround * sizeof(float));
-	hipMalloc((void**)&m_groundGrid.P, m_params.data[0].sizeGround * sizeof(float));
-	hipMalloc((void**)&m_groundGrid.t, m_params.data[0].sizeGround * sizeof(float));
-	hipMalloc((void**)&m_groundGrid.T, m_params.data[0].sizeGround * sizeof(float));
-	hipMalloc((void**)&m_dummyArrayGround, m_params.data[0].sizeGround * sizeof(float));
-	hipMalloc((void**)&m_dummyArrayGround2, m_params.data[0].sizeGround * sizeof(float));
+	hipMalloc((void**)&m_groundGrid.Qrs, m_params.table.totalGroundSize * sizeof(float));
+	hipMalloc((void**)&m_groundGrid.Qgr, m_params.table.totalGroundSize * sizeof(float));
+	hipMalloc((void**)&m_groundGrid.Qgs, m_params.table.totalGroundSize * sizeof(float));
+	hipMalloc((void**)&m_groundGrid.Qgi, m_params.table.totalGroundSize * sizeof(float));
+	hipMalloc((void**)&m_groundGrid.P, m_params.table.totalGroundSize * sizeof(float));
+	hipMalloc((void**)&m_groundGrid.t, m_params.table.totalGroundSize * sizeof(float));
+	hipMalloc((void**)&m_groundGrid.T, m_params.table.totalGroundSize * sizeof(float));
+	hipMalloc((void**)&m_dummyArrayGround, m_params.table.totalGroundSize * sizeof(float));
+	hipMalloc((void**)&m_dummyArrayGround2, m_params.table.totalGroundSize * sizeof(float));
 
-	hipMalloc((void**)&m_GHeight, m_params.data[0].sizeGround * sizeof(int));
-	hipMalloc((void**)&m_dummyGHeight, m_params.data[0].sizeGround * sizeof(int));
+	hipMalloc((void**)&m_GHeight, m_params.table.totalGroundSize * sizeof(int));
+	hipMalloc((void**)&m_dummyGHeight, m_params.table.totalGroundSize * sizeof(int));
 
-	hipMalloc((void**)&m_array, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_outputArray, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_storPres, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_neighbourData, m_params.data[0].size * sizeof(Neigh));
-	hipMalloc((void**)&m_density, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_densityAir, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_oldDensityAir, m_params.data[0].size * sizeof(float));
+	hipMalloc((void**)&m_array, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_outputArray, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_storPres, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_neighbourData, m_params.table.totalSize * sizeof(Neigh));
+	hipMalloc((void**)&m_density, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_densityAir, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_oldDensityAir, m_params.table.totalSize * sizeof(float));
 
 	hipMalloc((void**)&m_microPhysRes, sizeof(microPhysicsParams));
 
 	//Default values
-	hipMalloc((void**)&m_defaultPressure, m_params.data[0].sizeY * sizeof(float));
-	hipMalloc((void**)&m_defaultVelX, m_params.data[0].sizeY * sizeof(float));
-	hipMalloc((void**)&m_defaultVelZ, m_params.data[0].sizeY * sizeof(float));
-	hipMalloc((void**)&m_isentropicTemp, m_params.data[0].sizeY * sizeof(float));
-	hipMalloc((void**)&m_isentropicVapor, m_params.data[0].sizeY * sizeof(float));
-	hipMalloc((void**)&m_dummyArray, m_params.data[0].sizeY * sizeof(float));
-	hipMalloc((void**)&m_dummyArraySky2, m_params.data[0].sizeY * sizeof(float));
+	hipMalloc((void**)&m_defaultPressure, m_params.table.totalYSize * sizeof(float));
+	hipMalloc((void**)&m_defaultVelX, m_params.table.totalYSize * sizeof(float));
+	hipMalloc((void**)&m_defaultVelZ, m_params.table.totalYSize * sizeof(float));
+	hipMalloc((void**)&m_isentropicTemp, m_params.table.totalYSize * sizeof(float));
+	hipMalloc((void**)&m_isentropicVapor, m_params.table.totalYSize * sizeof(float));
+	hipMalloc((void**)&m_dummyArrayY, m_params.table.totalYSize * sizeof(float));
+	hipMalloc((void**)&m_dummyArrayY2, m_params.table.totalYSize * sizeof(float));
 
 	//Heat
-	hipMalloc((void**)&m_condens, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_depos, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_freeze, m_params.data[0].size * sizeof(float));
+	hipMalloc((void**)&m_condens, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_depos, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_freeze, m_params.table.totalSize * sizeof(float));
 
 	//Single values
 	hipMalloc((void**)&m_singleStor0, sizeof(float));
+	hipMalloc((void**)&m_dtStor, sizeof(float));
+	hipMalloc((void**)&m_singleStor1, sizeof(int));
 	hipMalloc((void**)&m_sigma0, sizeof(float));
 	hipMalloc((void**)&m_sigma1, sizeof(float));
 	hipMalloc((void**)&m_firstValid, sizeof(int));
 	hipMalloc((void**)&m_storBool, sizeof(bool));
 
-	hipError_t err = hipGetLastError();
+	hipStreamSynchronize(simStream);
+	err = hipGetLastError();
 	if (err != hipSuccess) {
-		std::cerr << "error environment.cu allocateData(): " << hipGetErrorString(err) << std::endl;
+		std::cerr << "error environment.cu allocateData() 2: " << hipGetErrorString(err) << std::endl;
 		assert(false);
 	}
 
 	//Extra storage
-	hipMalloc((void**)&m_stor0, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_stor1, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_stor2, m_params.data[0].size * sizeof(float));
-	hipMalloc((void**)&m_A, m_params.data[0].size * sizeof(float4));
-	hipMalloc((void**)&m_precon, m_params.data[0].size * sizeof(float));
+	hipMalloc((void**)&m_stor0, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_stor1, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_stor2, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_storGrid3, MAXGRIDRESOLUTIONS * sizeof(float));
+	hipMalloc((void**)&m_subDtGrids, MAXGRIDRESOLUTIONS * sizeof(float));
+	hipMalloc((void**)&m_A, m_params.table.totalSize * sizeof(float4));
+	hipMalloc((void**)&m_precon, m_params.table.totalSize * sizeof(float));
 
-	hipMemsetAsync(m_envGrid.Qv, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_envGrid.Qw, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_envGrid.Qc, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_envGrid.Qr, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_envGrid.Qs, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_envGrid.Qi, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_envGrid.potTemp, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_envGrid.velfieldX, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_envGrid.velfieldY, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_envGrid.velfieldZ, 0, m_params.data[0].size * sizeof(float), simStream);
+	// Debug Values
+	hipMalloc((void**)&m_debugArray0, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_debugArray1, m_params.table.totalSize * sizeof(float));
+	hipMalloc((void**)&m_debugArray2, m_params.table.totalSize * sizeof(float));
+
+	hipMemsetAsync(m_envGrid.Qv, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_envGrid.Qw, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_envGrid.Qc, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_envGrid.Qr, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_envGrid.Qs, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_envGrid.Qi, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_envGrid.potTemp, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_envGrid.velfieldX, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_envGrid.velfieldY, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_envGrid.velfieldZ, 0, m_params.table.totalSize * sizeof(float), simStream);
 
 	// Middle-man buffer
-	hipMemsetAsync(m_middleManBuffer.Qv, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_middleManBuffer.Qw, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_middleManBuffer.Qc, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_middleManBuffer.Qr, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_middleManBuffer.Qs, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_middleManBuffer.Qi, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_middleManBuffer.potTemp, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_middleManBuffer.velfieldX, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_middleManBuffer.velfieldY, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_middleManBuffer.velfieldZ, 0, m_params.data[0].size * sizeof(float), simStream);
+	hipMemsetAsync(m_middleManBuffer.Qv, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_middleManBuffer.Qw, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_middleManBuffer.Qc, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_middleManBuffer.Qr, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_middleManBuffer.Qs, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_middleManBuffer.Qi, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_middleManBuffer.potTemp, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_middleManBuffer.velfieldX, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_middleManBuffer.velfieldY, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_middleManBuffer.velfieldZ, 0, m_params.table.totalSize * sizeof(float), simStream);
 
 
-	int3 size = make_int3(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ);
+	multiGridKernelLauncherGround(setToValue, 0, m_groundGrid.Qrs, 0.001f, true, false);
+	hipMemsetAsync(m_groundGrid.Qgr, 0, m_params.table.totalGroundSize * sizeof(float), simStream);
+	hipMemsetAsync(m_groundGrid.Qgs, 0, m_params.table.totalGroundSize * sizeof(float), simStream);
+	hipMemsetAsync(m_groundGrid.Qgi, 0, m_params.table.totalGroundSize * sizeof(float), simStream);
+	multiGridKernelLauncherGround(setToValue, 0, m_groundGrid.P, 1000.0f, true, false);
+	multiGridKernelLauncherGround(setToValue, 0, m_groundGrid.T, 315.15f, true, false);
+	hipMemsetAsync(m_groundGrid.t, 0, m_params.table.totalGroundSize * sizeof(float), simStream);
 
-	setToValue <<<m_params.data[0].sizeZ, m_params.data[0].sizeX, 0, simStream >>> (size, m_groundGrid.Qrs, 0.001f, 1, 0);
-	hipMemsetAsync(m_groundGrid.Qgr, 0, m_params.data[0].sizeGround * sizeof(float), simStream);
-	hipMemsetAsync(m_groundGrid.Qgs, 0, m_params.data[0].sizeGround * sizeof(float), simStream);
-	hipMemsetAsync(m_groundGrid.Qgi, 0, m_params.data[0].sizeGround * sizeof(float), simStream);
-	setToValue <<<m_params.data[0].sizeZ, m_params.data[0].sizeX, 0, simStream >>> (size, m_groundGrid.P, 1000.0f, 1, 0);
-	setToValue <<<m_params.data[0].sizeZ, m_params.data[0].sizeX, 0, simStream >>> (size, m_groundGrid.T, 315.15f, 1, 0);
-	hipMemsetAsync(m_groundGrid.t, 0, m_params.data[0].sizeGround * sizeof(float), simStream);
-
+	hipStreamSynchronize(simStream);
 	err = hipGetLastError();
 	if (err != hipSuccess) {
-		std::cerr << "error: " << hipGetErrorString(err) << std::endl;
+		std::cerr << "error environment.cu allocateData() 3: " << hipGetErrorString(err) << std::endl;
 		assert(false);
 	}
 
@@ -242,17 +294,27 @@ void environmentGPU::allocateData()
 	initDiffuseGPUGraph(m_envGrid.Qr, 5);
 	initDiffuseGPUGraph(m_envGrid.Qs, 5);
 	initDiffuseGPUGraph(m_envGrid.Qi, 5);
+	
+	hipStreamSynchronize(simStream);
+	err = hipGetLastError();
+	if (err != hipSuccess) {
+		std::cerr << "error envirnoment.cu allocateData() 4: " << hipGetErrorString(err) << std::endl;
+		assert(false);
+	}
 
-	initAdvectPPMWGPUGraph(m_envGrid.potTemp, m_isentropicTemp, BOUNDSTEMP);
-	initAdvectPPMWGPUGraph(m_envGrid.velfieldX, m_defaultVelX, BOUNDSVELXZ);
-	initAdvectPPMWGPUGraph(m_envGrid.velfieldY, m_dummyArray, BOUNDSVELY);
-	initAdvectPPMWGPUGraph(m_envGrid.velfieldZ, m_defaultVelZ, BOUNDSVELXZ);
-	initAdvectPPMWGPUGraph(m_envGrid.Qv, m_isentropicVapor, BOUNDSVAPOR);
-	initAdvectPPMWGPUGraph(m_envGrid.Qw, m_dummyArray, BOUNDSMIXINGRATIOS);
-	initAdvectPPMWGPUGraph(m_envGrid.Qc, m_dummyArray, BOUNDSMIXINGRATIOS);
-	initAdvectPPMWGPUGraph(m_envGrid.Qr, m_dummyArray, BOUNDSMIXINGRATIOS);
-	initAdvectPPMWGPUGraph(m_envGrid.Qs, m_dummyArray, BOUNDSMIXINGRATIOS);
-	initAdvectPPMWGPUGraph(m_envGrid.Qi, m_dummyArray, BOUNDSMIXINGRATIOS);
+	for (int i = 0; i < m_params.table.grids; i++)
+	{
+		initAdvectPPMWGPUGraph(i, m_envGrid.potTemp, m_isentropicTemp, BOUNDSTEMP, NONE);
+		initAdvectPPMWGPUGraph(i, m_envGrid.velfieldX, m_defaultVelX, BOUNDSVELXZ, RIGHT);
+		initAdvectPPMWGPUGraph(i, m_envGrid.velfieldY, m_dummyArrayY, BOUNDSVELY, UP);
+		initAdvectPPMWGPUGraph(i, m_envGrid.velfieldZ, m_defaultVelZ, BOUNDSVELXZ, FORWARD);
+		initAdvectPPMWGPUGraph(i, m_envGrid.Qv, m_isentropicVapor, BOUNDSVAPOR, NONE);
+		initAdvectPPMWGPUGraph(i, m_envGrid.Qw, m_dummyArrayY, BOUNDSMIXINGRATIOS, NONE);
+		initAdvectPPMWGPUGraph(i, m_envGrid.Qc, m_dummyArrayY, BOUNDSMIXINGRATIOS, NONE);
+		initAdvectPPMWGPUGraph(i, m_envGrid.Qr, m_dummyArrayY, BOUNDSMIXINGRATIOS, NONE);
+		initAdvectPPMWGPUGraph(i, m_envGrid.Qs, m_dummyArrayY, BOUNDSMIXINGRATIOS, NONE);
+		initAdvectPPMWGPUGraph(i, m_envGrid.Qi, m_dummyArrayY, BOUNDSMIXINGRATIOS, NONE);
+	}
 
 	initPressureProjectGraph();
 
@@ -261,13 +323,13 @@ void environmentGPU::allocateData()
 	hipMemGetInfo(&freeMem2, &totalMem);
 	size_t memUsed = (freeMem / 1024 / 1024) - (freeMem2 / 1024 / 1024);
 
-	printf("GPU Memory used: %zu\n", memUsed);
+	printf("GPU Memory allocated: %zu\n", memUsed);
 
 	// Last error check to make sure initialization went correct
-	hipStreamSynchronize(simStream);
+	hipDeviceSynchronize();
 	err = hipGetLastError();
 	if (err != hipSuccess) {
-		std::cerr << "error envirnoment.cu allocateData() 2: " << hipGetErrorString(err) << std::endl;
+		std::cerr << "error envirnoment.cu allocateData() 4: " << hipGetErrorString(err) << std::endl;
 		assert(false);
 	}
 
@@ -286,8 +348,14 @@ void environmentGPU::freeData()
 	lockGlobal();
 
 	//Free space
+	hipFree(m_debugArray2);
+	hipFree(m_debugArray1);
+	hipFree(m_debugArray0);
+
 	hipFree(m_precon);
 	hipFree(m_A);
+	hipFree(m_subDtGrids);
+	hipFree(m_storGrid3);
 	hipFree(m_stor2);
 	hipFree(m_stor1);
 	hipFree(m_stor0);
@@ -296,14 +364,16 @@ void environmentGPU::freeData()
 	hipFree(m_firstValid);
 	hipFree(m_sigma1);
 	hipFree(m_sigma0);
+	hipFree(m_dtStor);
+	hipFree(m_singleStor1);
 	hipFree(m_singleStor0);
 
 	hipFree(m_freeze);
 	hipFree(m_depos);
 	hipFree(m_condens);
 
-	hipFree(m_dummyArraySky2);
-	hipFree(m_dummyArray);
+	hipFree(m_dummyArrayY2);
+	hipFree(m_dummyArrayY);
 	hipFree(m_isentropicVapor);
 	hipFree(m_isentropicTemp);
 	hipFree(m_defaultVelZ);
@@ -385,73 +455,92 @@ void environmentGPU::freeData()
 	unlockGlobal();
 }
 
-void environmentGPU::init(float* potTemps, glm::vec3* velField, float* Qv, float* groundTemp, float* groundPres, float* pressures, float* smallPressure)
+void environmentGPU::init(int level, float* potTemps, glm::vec3* velField, float* Qv, float* groundTemp, float* groundPres, float* pressures, float* smallPressure)
 {
 	// Allocate data first if we have not done it yet.
 	if (!allocatedData) allocateData();
 
 	// Synchronize all GPU
 	hipDeviceSynchronize();
+	const gridData& grid = m_params.table.grid[level];
+
+	dim3 gridDimGround = dim3(m_params.dataLaunchGround[level].gridDimX, m_params.dataLaunchGround[level].gridDimY, m_params.dataLaunchGround[level].gridDimZ);
+	dim3 blockDimGround = dim3(m_params.dataLaunchGround[level].blockDimX, m_params.dataLaunchGround[level].blockDimY, m_params.dataLaunchGround[level].blockDimZ);
+	dim3 gridDim = dim3(m_params.dataLaunch[level].gridDimX, m_params.dataLaunch[level].gridDimY, m_params.dataLaunch[level].gridDimZ);
+	dim3 blockDim = dim3(m_params.dataLaunch[level].blockDimX, m_params.dataLaunch[level].blockDimY, m_params.dataLaunch[level].blockDimZ);
+	dim3 gridDimGhost = dim3(m_launchDimGhost[level].gridDimX, m_launchDimGhost[level].gridDimY, m_launchDimGhost[level].gridDimZ);
+	dim3 blockDimGhost = dim3(m_launchDimGhost[level].blockDimX, m_launchDimGhost[level].blockDimY, m_launchDimGhost[level].blockDimZ);
+	dim3 gridDimGhostGround = dim3(m_launchDimGhostGround[level].gridDimX, m_launchDimGhostGround[level].gridDimY, m_launchDimGhostGround[level].gridDimZ);
+	dim3 blockDimGhostGround = dim3(m_launchDimGhostGround[level].blockDimX, m_launchDimGhostGround[level].blockDimY, m_launchDimGhostGround[level].blockDimZ);
 
 	//Init sky
-	hipMemcpyAsync(m_envGrid.potTemp, potTemps, m_params.data[0].size * sizeof(float), hipMemcpyHostToDevice, simStream);
+	hipMemcpyAsync(&m_envGrid.potTemp[grid.idxOffset], potTemps, grid.size * sizeof(float), hipMemcpyHostToDevice, simStream);
 	
+	// Init events
+	hipEventCreate(reinterpret_cast<hipEvent_t*>(&m_renderCopyReadyEvent));
+	hipEventCreate(reinterpret_cast<hipEvent_t*>(&m_simCopyReadyEvent));
+	hipEventCreate(reinterpret_cast<hipEvent_t*>(&m_maxVelEvent));
+
 	//First check
+	hipDeviceSynchronize();
 	hipError_t err = hipGetLastError();
 	if (err != hipSuccess) {
 		std::cerr << "error environment.cu init() : " << hipGetErrorString(err) << std::endl;
 		assert(false);
 	}
 
-	int3 size = make_int3(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ);
-
 
 	{
-		float* velX = new float[m_params.data[0].size];
-		float* velY = new float[m_params.data[0].size];
-		float* velZ = new float[m_params.data[0].size];
+		float* velX = new float[grid.size];
+		float* velY = new float[grid.size];
+		float* velZ = new float[grid.size];
 
-		for (int i = 0; i < m_params.data[0].size; i++)
+		for (int i = 0; i < grid.size; i++)
 		{
 			velX[i] = velField[i].x;
 			velY[i] = velField[i].y;
 			velZ[i] = velField[i].z;
 		}
-		hipMemcpyAsync(m_envGrid.velfieldX, velX, m_params.data[0].size * sizeof(float), hipMemcpyHostToDevice, simStream);
-		hipMemcpyAsync(m_envGrid.velfieldY, velY, m_params.data[0].size * sizeof(float), hipMemcpyHostToDevice, simStream);
-		hipMemcpyAsync(m_envGrid.velfieldZ, velZ, m_params.data[0].size * sizeof(float), hipMemcpyHostToDevice, simStream);
+		// Add index offset for this current grid
+		hipMemcpyAsync(&m_envGrid.velfieldX[grid.idxOffset], velX, grid.size * sizeof(float), hipMemcpyHostToDevice, simStream);
+		hipMemcpyAsync(&m_envGrid.velfieldY[grid.idxOffset], velY, grid.size * sizeof(float), hipMemcpyHostToDevice, simStream);
+		hipMemcpyAsync(&m_envGrid.velfieldZ[grid.idxOffset], velZ, grid.size * sizeof(float), hipMemcpyHostToDevice, simStream);
 
 		delete[] velX;
 		delete[] velY;
 		delete[] velZ;
 	}
 
-	hipMemcpyAsync(m_envGrid.Qv, Qv, m_params.data[0].size * sizeof(float), hipMemcpyHostToDevice, simStream);
+	hipMemcpyAsync(&m_envGrid.Qv[grid.idxOffset], Qv, grid.size * sizeof(float), hipMemcpyHostToDevice, simStream);
 
+	hipMemcpyAsync(&m_groundGrid.T[grid.idxOffsetGround], groundTemp, grid.sizeGround * sizeof(float), hipMemcpyHostToDevice, simStream);
 
-	hipMemcpyAsync(m_groundGrid.T, groundTemp, m_params.data[0].sizeGround * sizeof(float), hipMemcpyHostToDevice, simStream);
-	hipMemcpyAsync(groundTemp, m_groundGrid.T, m_params.data[0].sizeGround * sizeof(float), hipMemcpyDeviceToHost, simStream);
-
-	hipMemcpyAsync(m_groundGrid.P, groundPres, m_params.data[0].sizeGround * sizeof(float), hipMemcpyHostToDevice, simStream);
-	hipMemcpyAsync(m_defaultPressure, smallPressure, m_params.data[0].sizeY * sizeof(float), hipMemcpyHostToDevice, simStream);
-	hipMemcpyAsync(m_envGrid.pressure, pressures, m_params.data[0].size * sizeof(float), hipMemcpyHostToDevice, simStream);
+	hipMemcpyAsync(&m_groundGrid.P[grid.idxOffsetGround], groundPres, grid.sizeGround * sizeof(float), hipMemcpyHostToDevice, simStream);
+	hipMemcpyAsync(&m_defaultPressure[grid.idxOffsetY], smallPressure, grid.sizeY * sizeof(float), hipMemcpyHostToDevice, simStream);
+	hipMemcpyAsync(&m_envGrid.pressure[grid.idxOffset], pressures, grid.size * sizeof(float), hipMemcpyHostToDevice, simStream);
 
 	// Set values using offset, with the 2D, you can add an offset
 	// This also works for 3D, since we first store the X then Y then Z, so we can just ignore the Z.
-	hipMemcpy2DAsync(m_isentropicTemp, sizeof(float), m_envGrid.potTemp, m_params.data[0].sizeX * sizeof(float), sizeof(float), m_params.data[0].sizeY, hipMemcpyDeviceToDevice, simStream);
-	hipMemcpy2DAsync(m_isentropicVapor, sizeof(float), m_envGrid.Qv, m_params.data[0].sizeX * sizeof(float), sizeof(float), m_params.data[0].sizeY, hipMemcpyDeviceToDevice, simStream);
-	hipMemcpy2DAsync(m_defaultVelX, sizeof(float), m_envGrid.velfieldX, m_params.data[0].sizeX * sizeof(float), sizeof(float), m_params.data[0].sizeY, hipMemcpyDeviceToDevice, simStream);
-	hipMemcpy2DAsync(m_defaultVelZ, sizeof(float), m_envGrid.velfieldZ, m_params.data[0].sizeX * sizeof(float), sizeof(float), m_params.data[0].sizeY, hipMemcpyDeviceToDevice, simStream);
-	setToValue <<<m_params.data[0].sizeY, 1, 0, simStream >>> (size, m_dummyArray, 1.0f, 1, 0);
+	// This does work with possible children since it will only do it for the first slice which never includes children.
+	int offsetFreeSlice = level == 0 ? 0 : grid.resDecrease + grid.resDecrease * grid.sizeX * grid.sizeY + grid.idxOffset; // Offset for ghost cells
+	hipMemcpy2DAsync(&m_isentropicTemp[grid.idxOffsetY], sizeof(float), &m_envGrid.potTemp[offsetFreeSlice], grid.sizeX * sizeof(float), sizeof(float), grid.sizeY, hipMemcpyDeviceToDevice, simStream);
+	//hipMemcpy2DAsync(&potTemps[grid.idxOffsetY], sizeof(float), &m_envGrid.potTemp[offsetFreeSlice], grid.sizeX * sizeof(float), sizeof(float), grid.sizeY, cudaMemcpyDeviceToHost, simStream);
+	
+	hipMemcpy2DAsync(&m_isentropicVapor[grid.idxOffsetY], sizeof(float), &m_envGrid.Qv[offsetFreeSlice], grid.sizeX * sizeof(float), sizeof(float), grid.sizeY, hipMemcpyDeviceToDevice, simStream);
+	hipMemcpy2DAsync(&m_defaultVelX[grid.idxOffsetY], sizeof(float), &m_envGrid.velfieldX[offsetFreeSlice], grid.sizeX * sizeof(float), sizeof(float), grid.sizeY, hipMemcpyDeviceToDevice, simStream);
+	hipMemcpy2DAsync(&m_defaultVelZ[grid.idxOffsetY], sizeof(float), &m_envGrid.velfieldZ[offsetFreeSlice], grid.sizeX * sizeof(float), sizeof(float), grid.sizeY, hipMemcpyDeviceToDevice, simStream);
 
+	multiGridKernelLauncherY(debugPrintArray, 0, m_isentropicTemp, false, true);
+
+	multiGridKernelLauncherY(setToValue, 0, m_dummyArrayY, 1.0f, false, true);
 	// Randomize the environment a bit
-	randomArray <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_envGrid.potTemp, -0.1f, 0.1f, m_params.data[0].sizeZ, 100);
-	randomArray <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_envGrid.Qv, 0.0f, 0.0001f, m_params.data[0].sizeZ, 101);
+	randomArray<<<gridDim, blockDim, 0, simStream>>>(m_params.table, level, m_envGrid.potTemp, -0.1f, 0.1f, 100, false);
+	randomArray<<<gridDim, blockDim, 0, simStream>>>(m_params.table, level, m_envGrid.Qv, 0.0f, 0.0001f, 101, false);
+	randomArray<<<gridDim, blockDim, 0, simStream>>>(m_params.table, level, m_envGrid.velfieldX, -0.2f, 0.2f, 102, false);
+	randomArray<<<gridDim, blockDim, 0, simStream>>>(m_params.table, level, m_envGrid.velfieldY, -0.2f, 0.2f, 103, false);
+	randomArray<<<gridDim, blockDim, 0, simStream>>>(m_params.table, level, m_envGrid.velfieldZ, -0.2f, 0.2f, 104, false);
 
-	randomArray <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_envGrid.velfieldX, 0.5f, 0.5f, m_params.data[0].sizeZ, 102);
-	randomArray <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_envGrid.velfieldY, -0.2f, 0.2f, m_params.data[0].sizeZ, 103);
-	randomArray <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_envGrid.velfieldZ, 0.5f, 0.5f, m_params.data[0].sizeZ, 104);
-
+	hipDeviceSynchronize();
 	err = hipGetLastError();
 	if (err != hipSuccess) {
 		std::cerr << "error environment.cu init() 2: " << hipGetErrorString(err) << std::endl;
@@ -459,27 +548,39 @@ void environmentGPU::init(float* potTemps, glm::vec3* velField, float* Qv, float
 	}
 
 	// Reset pressure
-	hipMemsetAsync(m_storPres, 0, m_params.data[0].size * sizeof(float), simStream);
+	hipMemsetAsync(&m_storPres[grid.idxOffset], 0, grid.size * sizeof(float), simStream);
 
 	//Init ground
-	float* noise = nullptr;
+	float* noise = new float[grid.sizeX * grid.sizeZ];
 	float* noiseGPU = nullptr;
-	hipHostMalloc(&noise, m_params.data[0].sizeGround * sizeof(float), hipHostMallocDefault);
-	hipMallocAsync(reinterpret_cast<void**>(&noiseGPU), m_params.data[0].sizeGround * sizeof(float), simStream);
+	hipMallocAsync(reinterpret_cast<void**>(&noiseGPU), grid.sizeX * grid.sizeZ * sizeof(float), simStream);
 	//Generate noise
-	PNoise2D(100, noise, m_params.data[0].sizeX, m_params.data[0].sizeZ, 12);
+	PNoise2D(100, noise, grid.sizeX, grid.sizeZ, 12);
+	hipDeviceSynchronize(); // Sync GPU and CPU before copy
 	err = hipGetLastError();
 	if (err != hipSuccess) {
 		std::cerr << "error environment.cu init() 3: " << hipGetErrorString(err) << std::endl;
 		assert(false);
 	}
-	hipMemcpyAsync(noiseGPU, noise, m_params.data[0].sizeGround * sizeof(float), hipMemcpyHostToDevice, simStream);
+	hipMemcpyAsync(noiseGPU, noise, grid.sizeX * grid.sizeZ * sizeof(float), hipMemcpyHostToDevice, simStream);
 	const float maxHeight = 0.2f;
-	initGroundHeightGPU <<<m_params.data[0].sizeZ, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, noiseGPU, maxHeight);
+	initGroundHeightGPU<<<gridDimGhostGround, blockDimGhostGround, 0, simStream >>>(grid, m_GHeight, noiseGPU, maxHeight);
+
 	hipStreamSynchronize(simStream);
+	err = hipGetLastError();
+	if (err != hipSuccess) {
+		std::cerr << "error environment.cu init() 4: " << hipGetErrorString(err) << std::endl;
+		assert(false);
+	}
 
 	hipFree(noiseGPU);
-	hipHostFree(noise);
+	free(noise);
+
+	if (level == m_params.table.grids - 1) // At final grid initialization
+	{
+		// Set sub steps for current initialization. 
+		updateSubSteps(1.0f / 60.0f, 1.0f);
+	}
 
 	err = hipGetLastError();
 	if (err != hipSuccess) {
@@ -488,21 +589,23 @@ void environmentGPU::init(float* potTemps, glm::vec3* velField, float* Qv, float
 	}
 
 	//Initialize density
-	hipMemsetAsync(m_densityAir, 0, m_params.data[0].size * sizeof(float), simStream);
-	initDensity <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_densityAir, m_envGrid.potTemp, m_envGrid.pressure, m_envGrid.Qv, m_groundGrid.P);
-	hipMemcpyAsync(m_oldDensityAir, m_densityAir, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+	hipMemsetAsync(&m_densityAir[grid.idxOffset], 0, grid.size * sizeof(float), simStream);
+	initDensity <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_GHeight, m_densityAir, m_envGrid.potTemp, m_envGrid.pressure, m_envGrid.Qv, m_groundGrid.P);
+	hipMemcpyAsync(&m_oldDensityAir[grid.idxOffset], &m_densityAir[grid.idxOffset], grid.size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
 
 	//Reset values that are in ground
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.potTemp, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qv, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qw, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qc, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qr, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qs, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qi, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.velfieldX, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.velfieldY, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.velfieldZ, m_GHeight);
+	hipStreamSynchronize(simStream);
+
+	resetValueInGround <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_envGrid.potTemp, m_GHeight);
+	resetValueInGround <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_envGrid.Qv, m_GHeight);
+	resetValueInGround <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_envGrid.Qw, m_GHeight);
+	resetValueInGround <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_envGrid.Qc, m_GHeight);
+	resetValueInGround <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_envGrid.Qr, m_GHeight);
+	resetValueInGround <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_envGrid.Qs, m_GHeight);
+	resetValueInGround <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_envGrid.Qi, m_GHeight);
+	resetValueInGround <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_envGrid.velfieldX, m_GHeight);
+	resetValueInGround <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_envGrid.velfieldY, m_GHeight);
+	resetValueInGround <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_envGrid.velfieldZ, m_GHeight);
 	hipStreamSynchronize(simStream);
 	err = hipGetLastError();
 	if (err != hipSuccess) {
@@ -510,9 +613,12 @@ void environmentGPU::init(float* potTemps, glm::vec3* velField, float* Qv, float
 		assert(false);
 	}
 
-	hipMemsetAsync(m_neighbourData, 0, m_params.data[0].size * sizeof(Neigh), simStream);
-	computeNeighbourGPU <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_neighbourData);
-	computeIsenTempGroundGPU <<<m_params.data[0].sizeZ, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_groundGrid.T, m_isentropicTemp, m_groundGrid.P, m_envGrid.pressure, m_GHeight);
+	// Neighbor init
+	hipMemsetAsync(&m_neighbourData[grid.idxOffset], 0, grid.size * sizeof(Neigh), simStream);
+	computeNeighbourGPU <<<gridDim, blockDim, 0, simStream >>> (m_params.table, level, m_GHeight, m_neighbourData);
+	// Ground temp init
+	computeIsenTempGroundGPU <<<gridDimGround, blockDimGround, 0, simStream >>> (m_params.table, level, m_groundGrid.T, m_isentropicTemp, m_groundGrid.P, m_envGrid.pressure, m_GHeight);
+	
 	hipStreamSynchronize(simStream);
 	err = hipGetLastError();
 	if (err != hipSuccess) {
@@ -520,20 +626,17 @@ void environmentGPU::init(float* potTemps, glm::vec3* velField, float* Qv, float
 		assert(false);
 	}
 
-	// Init events
-	hipEventCreate(reinterpret_cast<hipEvent_t*>(&m_renderCopyReadyEvent));
-	hipEventCreate(reinterpret_cast<hipEvent_t*>(&m_simCopyReadyEvent));
-	// And start with readying the simulation
+	// Start with readying the simulation
 	hipEventRecord(reinterpret_cast<hipEvent_t>(m_simCopyReadyEvent), simStream);
 
 
 	//Init other classes
-	initKernelSky(m_params.data[0], m_defaultVelX, m_defaultVelZ, simStream);
+	initKernelSky(simStream);
 	initGammasMicroPhysics(simStream);
 	
 	// Some more memory initializations
-	hipMemsetAsync(m_dummyGHeight, 0, m_params.data[0].sizeGround * sizeof(float), simStream);
-	hipMemsetAsync(m_outputArray, 0, m_params.data[0].size * sizeof(float), simStream);
+	hipMemsetAsync(&m_dummyGHeight[grid.idxOffsetGround], 0, grid.sizeGround * sizeof(float), simStream);
+	hipMemsetAsync(&m_outputArray[grid.idxOffset], 0, grid.size * sizeof(float), simStream);
 
 	hipStreamSynchronize(simStream);
 	err = hipGetLastError();
@@ -557,14 +660,14 @@ void environmentGPU::updateGPU(const float dt, const float speed)
 	m_updatingSimulation = true;
 
 	// Set values info
-	setConstantsKernelSky(dt, speed, -1.0f, simStream);
-
-	setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (make_int3(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ), m_density, 1.0f, m_params.data[0].sizeZ, 0);
+	setConstantsKernelSky(dt, speed, simStream);
+	float dtSpeed = dt * speed;
+	hipMemcpyAsync(m_dtStor, &dtSpeed, sizeof(float), hipMemcpyHostToDevice, simStream);  // Copy over dt value
+	multiGridKernelLauncher(setToValue, 0, m_density, 1.0f, false, false);
 
 	// Update ground if changed
 	if (m_updateGround) updateOutOfSyncGround();
 
-	hipStreamSynchronize(simStream);
 	err = hipGetLastError();
 	if (err != hipSuccess) {
 		std::cerr << "error environment.cu updateGPU(): " << hipGetErrorString(err) << std::endl;
@@ -574,6 +677,7 @@ void environmentGPU::updateGPU(const float dt, const float speed)
 	// 1. Update total incoming solar radiation 
 	// 2. Update Ground
 	// 3. Update Sky
+	// 4. Update Grid
 
 	// 1.
 	const float irridiance = irridianceGPU();
@@ -585,7 +689,6 @@ void environmentGPU::updateGPU(const float dt, const float speed)
 	}
 
 
-
 	// 2. ---------GROUND----------
 	{
 		// 1. Advect microphysics ground
@@ -594,28 +697,34 @@ void environmentGPU::updateGPU(const float dt, const float speed)
 		// 4. Update microphysic process ground and updateInput ground temp, also precip hitting ground
 
 		// 1.
-		advectGroundWater(dt, speed);
+		advectGroundWater();
 
 		// 2.
 		groundCoverageFactor();
 
 		// 3.
-		updateGroundTemps(dt, speed, irridiance);
+		updateGroundTemps(irridiance);
 
 		// 4.
 		microPhysicsGroundGPU(dt, speed, irridiance);
-		hipStreamSynchronize(simStream);
+		hipDeviceSynchronize();
 		err = hipGetLastError();
 		if (err != hipSuccess) {
-			std::cerr << "error environment.cu updateGPU() 3: " << hipGetErrorString(err) << std::endl;
+			std::cerr << "error environment.cu updateGPU() another: " << hipGetErrorString(err) << std::endl;
 			assert(false);
 		}
 	}
 
-	diffuseGPU(m_envGrid.potTemp, 0, dt * speed);
-	advectPPMWGPU(m_envGrid.potTemp, m_isentropicTemp, BOUNDSTEMP, dt * speed);
-
-	if (1) return; //TODO:
+	// DEbug test
+	diffuseGPU(m_envGrid.potTemp, 0);
+	diffuseGPU(m_envGrid.Qv, 1);
+	hipDeviceSynchronize();
+	err = hipGetLastError();
+	if (err != hipSuccess) {
+		std::cerr << "error environment.cu updateGPU() another: " << hipGetErrorString(err) << std::endl;
+		assert(false);
+	}
+	//advectPPMWGPU(m_envGrid.potTemp, m_isentropicTemp, BOUNDSTEMP, NONE);
 
 	// 3. -----------SKY-----------
 	{
@@ -627,89 +736,92 @@ void environmentGPU::updateGPU(const float dt, const float speed)
 		
 		// 4. Update microphysics and Compute heat transfer 
 
-		// 1. 
-		setTempsAtGround(dt, speed);
-		diffuseGPU(m_envGrid.potTemp, 0, dt * speed);
-		advectPPMWGPU(m_envGrid.potTemp, m_isentropicTemp, BOUNDSTEMP, dt * speed);
-		err = hipGetLastError();
-		if (err != hipSuccess) {
-			std::cerr << "error environment.cu updateGPU() 4: " << hipGetErrorString(err) << std::endl;
-			assert(false);
-		}
+		//// 1. 
+		//setTempsAtGround();
+		//diffuseGPU(m_envGrid.potTemp, 0);
+		//advectPPMWGPU(m_envGrid.potTemp, m_isentropicTemp, BOUNDSTEMP, NONE);
+		//err = hipGetLastError();
+		//if (err != hipSuccess) {
+		//	std::cerr << "error environment.cu updateGPU() 4: " << hipGetErrorString(err) << std::endl;
+		//	assert(false);
+		//}
 
-		//2.
-		calculateBuoyancy(dt * speed);
+		////2.
+		//calculateBuoyancy();
 
-		diffuseGPU(m_envGrid.velfieldX, 2, dt * speed);
-		diffuseGPU(m_envGrid.velfieldY, 3, dt * speed);
-		diffuseGPU(m_envGrid.velfieldZ, 4, dt * speed);
-		advectPPMWGPU(m_envGrid.velfieldX, m_defaultVelX, BOUNDSVELXZ, dt * speed);
-		hipMemsetAsync(m_dummyArray, 0, m_params.data[0].sizeY * sizeof(float), simStream);
-		advectPPMWGPU(m_envGrid.velfieldY, m_dummyArray, BOUNDSVELY, dt * speed);
-		advectPPMWGPU(m_envGrid.velfieldZ, m_defaultVelZ, BOUNDSVELXZ, dt * speed);
+		//diffuseGPU(m_envGrid.velfieldX, 2);
+		//diffuseGPU(m_envGrid.velfieldY, 3);
+		//diffuseGPU(m_envGrid.velfieldZ, 4);
+		//advectPPMWGPU(m_envGrid.velfieldX, m_defaultVelX, BOUNDSVELXZ, RIGHT);
+		//hipMemsetAsync(m_dummyArrayY, 0, m_params.table.totalYSize * sizeof(float), simStream);
+		//advectPPMWGPU(m_envGrid.velfieldY, m_dummyArrayY, BOUNDSVELY, UP);
+		//advectPPMWGPU(m_envGrid.velfieldZ, m_defaultVelZ, BOUNDSVELXZ, FORWARD);
 
-		initDensity <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_densityAir, m_envGrid.potTemp, m_envGrid.pressure, m_envGrid.Qv, m_groundGrid.P);
-		//hipDeviceSynchronize();
-		hipMemcpyAsync(m_oldDensityAir, m_densityAir, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
-		
-		// Debug
-		m_debugArray0 = m_densityAir;
+		//multiGridKernelLauncher(initDensity, 0, m_GHeight, m_densityAir, m_envGrid.potTemp, m_envGrid.pressure, m_envGrid.Qv, m_groundGrid.P);
+		//hipMemcpyAsync(m_oldDensityAir, m_densityAir, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+		//
+		//// Copy to debug array
+		//hipMemcpyAsync(m_debugArray0, m_densityAir, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream);
 
-		pressureProject(dt * speed);
-		err = hipGetLastError();
-		if (err != hipSuccess) {
-			std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
-			assert(false);
-		}
+		//pressureProject(dt * speed);
+		//err = hipGetLastError();
+		//if (err != hipSuccess) {
+		//	std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
+		//	assert(false);
+		//}
 	
-		calculateNewPressure <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_envGrid.pressure, m_densityAir, m_envGrid.potTemp, m_envGrid.Qv, m_groundGrid.P);
-		hipStreamSynchronize(simStream);
+		//multiGridKernelLauncher(calculateNewPressure, 0, m_GHeight, m_envGrid.pressure, m_densityAir, m_envGrid.potTemp, m_envGrid.Qv, m_groundGrid.P);
 
+		//// 3.	
+		//diffuseGPU(m_envGrid.Qv, 1);//Vapor
+		//advectPPMWGPU(m_envGrid.Qv, m_isentropicVapor, BOUNDSVAPOR, NONE);
 
-		// 3.	
-		diffuseGPU(m_envGrid.Qv, 1, dt * speed);//Vapor
-		advectPPMWGPU(m_envGrid.Qv, m_isentropicVapor, BOUNDSVAPOR, dt * speed);
+		//diffuseGPU(m_envGrid.Qw, 5);//Water cloud
+		//advectPPMWGPU(m_envGrid.Qw, m_dummyArrayY, BOUNDSMIXINGRATIOS, NONE);
+		//
+		//diffuseGPU(m_envGrid.Qc, 5);//Ice cloud
+		//advectPPMWGPU(m_envGrid.Qc, m_dummyArrayY, BOUNDSMIXINGRATIOS, NONE);
+		//
+		//diffuseGPU(m_envGrid.Qr, 5);//Rain
+		//advectPrecip(m_envGrid.Qr, 0);
+		//advectPPMWGPU(m_envGrid.Qr, m_dummyArrayY, BOUNDSMIXINGRATIOS, NONE);
+		//
+		//diffuseGPU(m_envGrid.Qs, 5);//Snow
+		//advectPrecip(m_envGrid.Qs, 1);
+		//advectPPMWGPU(m_envGrid.Qs, m_dummyArrayY, BOUNDSMIXINGRATIOS, NONE);
+		//
+		//diffuseGPU(m_envGrid.Qi, 5);//Ice/Hail
+		//advectPrecip(m_envGrid.Qi, 2);
+		//advectPPMWGPU(m_envGrid.Qi, m_dummyArrayY, BOUNDSMIXINGRATIOS, NONE);
 
-		diffuseGPU(m_envGrid.Qw, 5, dt * speed);//Water cloud
-		advectPPMWGPU(m_envGrid.Qw, m_dummyArray, BOUNDSMIXINGRATIOS, dt* speed);
-		
-		diffuseGPU(m_envGrid.Qc, 5, dt* speed);//Ice cloud
-		advectPPMWGPU(m_envGrid.Qc, m_dummyArray, BOUNDSMIXINGRATIOS, dt * speed);
-		
-		diffuseGPU(m_envGrid.Qr, 5, dt* speed);//Rain
-		advectPrecip(m_envGrid.Qr, 0, dt* speed);
-		advectPPMWGPU(m_envGrid.Qr, m_dummyArray, BOUNDSMIXINGRATIOS, dt * speed);
-		
-		diffuseGPU(m_envGrid.Qs, 5, dt* speed);//Snow
-		advectPrecip(m_envGrid.Qs, 1, dt* speed);
-		advectPPMWGPU(m_envGrid.Qs, m_dummyArray, BOUNDSMIXINGRATIOS, dt* speed);
-		
-		diffuseGPU(m_envGrid.Qi, 5, dt* speed);//Ice
-		advectPrecip(m_envGrid.Qi, 2, dt* speed);
-		advectPPMWGPU(m_envGrid.Qi, m_dummyArray, BOUNDSMIXINGRATIOS, dt * speed);
-
-		// 4.	
-		microPhysicsSkyGPU(dt, speed);
-		err = hipGetLastError();
-		if (err != hipSuccess) {
-			std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
-			assert(false);
-		}
+		//// 4.	
+		//microPhysicsSkyGPU(dt, speed);
+		//err = hipGetLastError();
+		//if (err != hipSuccess) {
+		//	std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
+		//	assert(false);
+		//}
 	}
 
+	// 4. -----------GRID-----------
+
+	// Update Substeps with Courant number for next iteration.
+	updateSubSteps(dt, speed);
+
+	// Update Relexation zone
+	updateRelaxationZone();
 	hipStreamSynchronize(simStream);
 
 	// Safely copy over data to our middle-man buffer
-	//
 	// Check if we need to wait for render event to finish copying
 	hipStreamWaitEvent(simStream, reinterpret_cast<hipEvent_t>(m_renderCopyReadyEvent), 0);
 	// TODO: add copies when needing more in the rendering
-	hipMemcpyAsync(m_middleManBuffer.Qw, m_envGrid.Qw, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
-	hipMemcpyAsync(m_middleManBuffer.Qr, m_envGrid.Qr, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
-	hipMemcpyAsync(m_middleManBuffer.Qs, m_envGrid.Qs, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
-	hipMemcpyAsync(m_middleManBuffer.velfieldX, m_envGrid.velfieldX, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
-	hipMemcpyAsync(m_middleManBuffer.velfieldY, m_envGrid.velfieldY, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
-	hipMemcpyAsync(m_middleManBuffer.velfieldZ, m_envGrid.velfieldZ, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+	hipMemcpyAsync(m_middleManBuffer.Qw, m_envGrid.Qw, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+	hipMemcpyAsync(m_middleManBuffer.Qr, m_envGrid.Qr, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+	hipMemcpyAsync(m_middleManBuffer.Qs, m_envGrid.Qs, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+	hipMemcpyAsync(m_middleManBuffer.velfieldX, m_envGrid.velfieldX, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+	hipMemcpyAsync(m_middleManBuffer.velfieldY, m_envGrid.velfieldY, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+	hipMemcpyAsync(m_middleManBuffer.velfieldZ, m_envGrid.velfieldZ, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream);
 	// Say we are ready
 	hipEventRecord(reinterpret_cast<hipEvent_t>(m_simCopyReadyEvent), simStream);
 
@@ -724,11 +836,11 @@ void environmentGPU::updateGPU(const float dt, const float speed)
 
 void environmentGPU::microPhysicsGroundGPU(const float dt, const float speed, const float irradiance)
 {
-	calculatePrecipHittingGroundMicroPhysicsGPU <<<m_params.data[0].sizeZ, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qv, m_envGrid.Qr, m_envGrid.Qs, m_envGrid.Qi,
+	multiGridKernelLauncherGround(calculatePrecipHittingGroundMicroPhysicsGPU, 0, m_envGrid.Qv, m_envGrid.Qr, m_envGrid.Qs, m_envGrid.Qi,
 		m_groundGrid.Qgr, m_groundGrid.Qgs, m_groundGrid.Qgi, dt, speed, m_groundGrid.T, m_envGrid.potTemp,
 		m_densityAir, m_envGrid.pressure, m_groundGrid.P, m_envGrid.velfieldX, m_GHeight);
 
-	calculateGroundMicroPhysicsGPU <<<m_params.data[0].sizeZ, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_groundGrid.Qrs, m_envGrid.Qv, m_groundGrid.Qgr, m_groundGrid.Qgs, m_groundGrid.Qgi,
+	multiGridKernelLauncherGround(calculateGroundMicroPhysicsGPU, 0, m_groundGrid.Qrs, m_envGrid.Qv, m_groundGrid.Qgr, m_groundGrid.Qgs, m_groundGrid.Qgi,
 		dt, speed, m_groundGrid.T, m_envGrid.potTemp, m_densityAir, m_envGrid.pressure, m_groundGrid.P, m_groundGrid.t, irradiance, m_envGrid.velfieldX, m_dummyArrayGround, m_GHeight);
 }
 
@@ -736,40 +848,34 @@ void environmentGPU::microPhysicsSkyGPU(const float dt, const float speed)
 {
 	//Reset
 	hipMemsetAsync(m_microPhysRes, 0, sizeof(microPhysicsParams), simStream);
-	const int sharedDataSize = m_blockDim.x * m_blockDim.y * sizeof(microPhysicsParams);
 
 	int3 minPos = make_int3(m_microPhysMinPos.x, m_microPhysMinPos.y, m_microPhysMinPos.z);
 	int3 maxPos = make_int3(m_microPhysMaxPos.x, m_microPhysMaxPos.y, m_microPhysMaxPos.z);
 
-	calculateEnvMicroPhysicsGPU<<<m_gridDim, m_blockDim, sharedDataSize, simStream >>>(m_params.data[0], m_envGrid.Qv, m_envGrid.Qw, m_envGrid.Qc, m_envGrid.Qr, m_envGrid.Qs, m_envGrid.Qi,
-		dt, speed, m_envGrid.potTemp, m_densityAir, m_envGrid.pressure, m_GHeight, m_groundGrid.P,
-		m_condens, m_depos, m_freeze, m_microPhysDataActive, minPos, maxPos, *m_microPhysRes);
+	multiGridKernelLauncherNoHalo(calculateEnvMicroPhysicsGPU, 1, m_envGrid.Qv, m_envGrid.Qw, m_envGrid.Qc, m_envGrid.Qr, m_envGrid.Qs, m_envGrid.Qi,
+															dt, speed, m_envGrid.potTemp, m_densityAir, m_envGrid.pressure, m_GHeight, m_groundGrid.P,
+															m_condens, m_depos, m_freeze, m_microPhysDataActive, minPos, maxPos, *m_microPhysRes);
 
-	//hipDeviceSynchronize();
 	hipError_t err = hipGetLastError();
 	if (err != hipSuccess) {
-		std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
+		std::cerr << "error environment.cu microPhysicsSkyGPU(): " << hipGetErrorString(err) << std::endl;
 		assert(false);
 	}
 
 	//Compute heat and add it to the potTemp
-	addHeatGPU <<<m_gridDim, m_blockDim, 0, simStream >>> (m_params.data[0], m_envGrid.Qv, m_envGrid.potTemp, m_condens, m_depos, m_freeze);
+	multiGridKernelLauncher(addHeatGPU, 0, m_envGrid.Qv, m_envGrid.potTemp, m_condens, m_depos, m_freeze);
 
 	err = hipGetLastError();
 	if (err != hipSuccess) {
-		std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
+		std::cerr << "error environment.cu microPhysicsSkyGPU() 2: " << hipGetErrorString(err) << std::endl;
 		assert(false);
 	}
 }
 
-void environmentGPU::diffuseGPU(float* diffuseArray, int type, const float dt)
+void environmentGPU::diffuseGPU(float* diffuseArray, int type)
 {
 	// Check if the graph was initialized
     initDiffuseGPUGraph(diffuseArray, type);
-
-	const float k = 0.005f * dt / (m_params.data[0].voxelSize * m_params.data[0].voxelSize);             // Viscosity value
-    hipMemcpyAsync(m_singleStor0, &k, sizeof(float), hipMemcpyHostToDevice, simStream);  // Copy over k value
-    hipStreamSynchronize(simStream); // Host copy synchronize
 
 	const int LOOPS = 20 / 2;  // Total loops for the Gauss-Seidel method (divided by 2 due to doing 2 times)
 
@@ -778,7 +884,6 @@ void environmentGPU::diffuseGPU(float* diffuseArray, int type, const float dt)
 		// Now actually launch the graph we created
 		hipGraphLaunch(reinterpret_cast<hipGraphExec_t>(m_diffuseExecutionGraphs[diffuseArray]), simStream);
 	}
-
 
 	hipError_t err = hipGetLastError();
 	if (err != hipSuccess) {
@@ -827,15 +932,10 @@ void environmentGPU::initDiffuseGPUGraph(float* diffuseArray, int type)
                 boundsConditions.up = CUSTOM;
                 break;
             case 5:  // Default
-                hipMemsetAsync(m_dummyArray, 0, m_params.data[0].sizeY * sizeof(float), simStream);
-                defaultArray = m_dummyArray;
+                hipMemsetAsync(m_dummyArrayY, 0, m_params.table.totalYSize * sizeof(float), simStream);
+                defaultArray = m_dummyArrayY;
                 break;
         }
-
-        hipMemcpyAsync(m_array, diffuseArray, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
-        const int sharedDataSize = (m_blockDim.x + 2) * (m_blockDim.y + 2) * sizeof(float);
-
-
 
 		// Use graphs to get rid of the overhaul between kernel launches
         // We only need to initialize the graph ones, afterwards we can reuse the graph.
@@ -843,18 +943,21 @@ void environmentGPU::initDiffuseGPUGraph(float* diffuseArray, int type)
 		hipGraph_t inputGraph;
 		hipStreamBeginCapture(simStream, hipStreamCaptureModeGlobal);
 
-		// Diffuse using red and black (chess pattern on which cells will get executed)
-		testKernelLauncher(diffuseRedBlack, sharedDataSize, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_array, m_outputArray, m_singleStor0, type, boundsConditions, true, m_neighbourData);
-		testKernelLauncher(diffuseRedBlack, sharedDataSize, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_array, m_outputArray, m_singleStor0, type, boundsConditions, false, m_neighbourData);
-		testKernelLauncher(diffuseRedBlack, sharedDataSize, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_outputArray, m_array, m_singleStor0, type, boundsConditions, true, m_neighbourData);
-		testKernelLauncher(diffuseRedBlack, sharedDataSize, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_outputArray, m_array, m_singleStor0, type, boundsConditions, false, m_neighbourData);
+		// Copy over the current array we are diffusing, to make sure the ghost cells are valid
+		hipMemcpyAsync(m_outputArray, diffuseArray, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream);
 
-		//diffuseRedBlack <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_array, m_outputArray, m_singleStor0, type, boundsConditions, true, m_neighbourData);
-		//diffuseRedBlack <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_array, m_outputArray, m_singleStor0, type, boundsConditions, false, m_neighbourData);
+		// Diffuse using red and black (chess pattern on which cells will get executed)
+		multiGridKernelLauncher(diffuseRedBlack, 1, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, diffuseArray, m_outputArray, m_dtStor, type, boundsConditions, true, m_neighbourData);
+		multiGridKernelLauncher(diffuseRedBlack, 1, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, diffuseArray, m_outputArray, m_dtStor, type, boundsConditions, false, m_neighbourData);
+		multiGridKernelLauncher(diffuseRedBlack, 1, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_outputArray, diffuseArray, m_dtStor, type, boundsConditions, true, m_neighbourData);
+		multiGridKernelLauncher(diffuseRedBlack, 1, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_outputArray, diffuseArray, m_dtStor, type, boundsConditions, false, m_neighbourData);
+
+		//diffuseRedBlack <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_array, m_outputArray, m_singleStor0, type, boundsConditions, true, m_neighbourData);
+		//diffuseRedBlack <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_array, m_outputArray, m_singleStor0, type, boundsConditions, false, m_neighbourData);
 		//
 		////Switch output and input around
-		//diffuseRedBlack <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_outputArray, m_array, m_singleStor0, type, boundsConditions, true, m_neighbourData);
-		//diffuseRedBlack <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_outputArray, m_array, m_singleStor0, type, boundsConditions, false, m_neighbourData);
+		//diffuseRedBlack <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_outputArray, m_array, m_singleStor0, type, boundsConditions, true, m_neighbourData);
+		//diffuseRedBlack <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, defaultArray, m_outputArray, m_array, m_singleStor0, type, boundsConditions, false, m_neighbourData);
 
 		hipGraphExec_t newGraph;
 		hipStreamEndCapture(simStream, &inputGraph);
@@ -872,23 +975,17 @@ void environmentGPU::initDiffuseGPUGraph(float* diffuseArray, int type)
 
 }
 
-void environmentGPU::advectGroundWater(const float , const float )
+void environmentGPU::advectGroundWater()
 {
-	// For the ground we use also use block and gridsize, but now X and Z instead of Y
-	dim3 grid(std::min(16, m_params.data[0].sizeX), std::min(16, m_params.data[0].sizeZ));
-	dim3 block((m_params.data[0].sizeX + 15) / 16, (m_params.data[0].sizeZ + 15) / 16);
-
-	const int sharedDataSize = (block.x + 2) * (block.y + 2) * sizeof(float) * 2;
-
-	advectGroundWaterGPU <<<grid, block, sharedDataSize, simStream >>> (m_params.data[0], m_GHeight, m_groundGrid.Qrs, m_groundGrid.Qgr);
+	multiGridKernelLauncherGround(advectGroundWaterGPU, 2, m_GHeight, m_groundGrid.Qrs, m_groundGrid.Qgr);
 }
 
-void environmentGPU::setTempsAtGround(const float dt, const float speed)
+void environmentGPU::setTempsAtGround()
 {
-	setTempsAtGroundGPU<<<m_params.data[0].sizeZ, m_params.data[0].sizeX, 0, simStream >>>(m_params.data[0], m_GHeight, m_envGrid.potTemp, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P, dt * speed);
+	multiGridKernelLauncherGround(setTempsAtGroundGPU, 0, m_GHeight, m_envGrid.potTemp, m_groundGrid.T, m_envGrid.pressure, m_groundGrid.P);
 }
 
-void environmentGPU::advectPPMWGPU(float* advectArray, const float* defaultVal, boundsEnv boundsVal, const float dt)
+void environmentGPU::advectPPMWGPU(float* advectArray, const float* defaultVal, boundsEnv boundsVal, direction windDir)
 {
 	//Create events to track time taking of parts
 	//cudaEvent_t start;
@@ -897,56 +994,25 @@ void environmentGPU::advectPPMWGPU(float* advectArray, const float* defaultVal, 
 	//cudaEventCreate(&stop);
 	//cudaEventRecord(start);
 
-
-	//Reset data
-	hipMemsetAsync(m_outputArray, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_stor0, 0, m_params.data[0].size * sizeof(float), simStream);
-	int3 size = make_int3(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ);
-	setToValue <<<m_params.data[0].sizeY, 1, 0, simStream >>> (size, m_dummyArraySky2, 1.0f, 1, 0);
-
-	//Recollect all threads before starting kernels
-	//hipDeviceSynchronize();
-
-
-	// Substeps based on highest courant number
-	// This is to make sure that the advecting value can not pass over 1 cell, for example:
-	// If velocity is too high, the value actually never passes this cell in one time frame but passes over.
-	// To fix this we use sub-steps.
-	hipMemsetAsync(m_singleStor0, 0, sizeof(float), simStream);
-	const int sharedDataSizeMaxDiv = m_blockDim.x * m_blockDim.y * sizeof(float);
-
-	// Get max velocity and base C of this.
-	dim3 shortBlockDim = m_blockDim;
-	shortBlockDim.z = 1;
-	getMaxDivergence <<<m_gridDim, shortBlockDim, sharedDataSizeMaxDiv, simStream >>> (m_params.data[0], m_GHeight, m_singleStor0, m_envGrid.velfieldX);
-	getMaxDivergence <<<m_gridDim, shortBlockDim, sharedDataSizeMaxDiv, simStream >>> (m_params.data[0], m_GHeight, m_singleStor0, m_envGrid.velfieldY);
-	getMaxDivergence <<<m_gridDim, shortBlockDim, sharedDataSizeMaxDiv, simStream >>> (m_params.data[0], m_GHeight, m_singleStor0, m_envGrid.velfieldZ);
-	float maxVel = 1.0f;
-	hipMemcpyAsync(&maxVel, m_singleStor0, sizeof(float), hipMemcpyDeviceToHost, simStream); // Causing long stall due to GPU work catching up to this point.
-
-
-	const float C = (maxVel + 1e-6f) * dt / m_params.data[0].voxelSize;
-	const float MAXSUBSTEPS = 100;
-
-	const int subSteps = int(fminf(ceilf(fabsf(C)), MAXSUBSTEPS));
-	float dtSub = dt / (subSteps + 1e-32f);
-	if (C > 25)
+	for (int i = 0; i < m_params.table.grids; i++)
 	{
-		printf("WARNING: Courant number is high: %f, increase size of voxels or decrease timesteps, %f, %i\n", C, dtSub, subSteps);
+		// Check if graph is initialized
+		initAdvectPPMWGPUGraph(i, advectArray, defaultVal, boundsVal, windDir);
 	}
 
-	// Now use single storage as dt holder
-	hipMemcpyAsync(m_singleStor0, &dtSub, sizeof(float), hipMemcpyHostToDevice, simStream);
-    hipStreamSynchronize(simStream); // Synchronize host copy
-
-	// Check if graph is initialized
-    initAdvectPPMWGPUGraph(advectArray, defaultVal, boundsVal);
+	//Reset data
+	hipMemsetAsync(m_outputArray, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_stor0, 0, m_params.table.totalSize * sizeof(float), simStream);
+	multiGridKernelLauncherY(setToValue, 0, m_dummyArrayY2, 1.0f, false, true);
 
 
-	for (int i = 0; i < subSteps; i++)
+	for (int i = 0; i < m_params.table.grids; i++)
 	{
-		// Now actually launch the graph we created
-		hipGraphLaunch(reinterpret_cast<hipGraphExec_t>(m_advectExecutionGraphs[advectArray]), simStream);
+		for (int s = 0; s < m_subStepsGrids[i]; s++)
+		{
+			// Now actually launch the graph we created
+			hipGraphLaunch(reinterpret_cast<hipGraphExec_t>(m_advectExecutionGraphs[(std::pair(advectArray, i))]), simStream);
+		}
 	}
 
 	//cudaFuncAttributes attr;
@@ -972,13 +1038,10 @@ void environmentGPU::advectPPMWGPU(float* advectArray, const float* defaultVal, 
 	//cudaEventDestroy(stop);
 }
 
-void environmentGPU::initAdvectPPMWGPUGraph(float* advectArray, const float* defaultVal, boundsEnv boundsVal)
+void environmentGPU::initAdvectPPMWGPUGraph(int level, float* advectArray, const float* defaultVal, boundsEnv boundsVal, direction windDir)
 {
-    if (m_advectExecutionGraphs.find(advectArray) == m_advectExecutionGraphs.end())
+    if (m_advectExecutionGraphs.find(std::pair(advectArray, level)) == m_advectExecutionGraphs.end())
 	{
-		int3 size = make_int3(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ);
-		const int sharedDataSize = (m_blockDim.x + 2) * (m_blockDim.y + 2) * sizeof(float);
-
         // Use graphs to get rid of the overhaul between kernel launches
         // We only need to initialize the graph ones, afterwards we can reuse the graph.
         // We do need a different graph for each different array, thus we use a map
@@ -996,85 +1059,110 @@ void environmentGPU::initAdvectPPMWGPUGraph(float* advectArray, const float* def
 		// 0.5X, 0.5Y, Z, 0.5Y, 0.5X
 
 
-		// Its kernel time, advecting 2 times half X, 2 times half Y and 1 time Z
+		dim3 gridDim = dim3(m_params.dataLaunch[level].gridDimX, m_params.dataLaunch[level].gridDimY, m_params.dataLaunch[level].gridDimZ);
+		dim3 blockDim = dim3(m_params.dataLaunch[level].blockDimX, m_params.dataLaunch[level].blockDimY, m_params.dataLaunch[level].blockDimZ);
+		unsigned int sharedDataSize = (blockDim.x + 2) * (blockDim.y + 2) * sizeof(float);
 
+		// Its kernel time, advecting 2 times half X, 2 times half Y and 1 time Z
+		hipError_t err = hipGetLastError();
+		if (err != hipSuccess) {
+			std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
+			assert(false);
+		}
 		//------------------------------ 0.5 X -----------------------------------
 
 		//First advect density and array on half X
-		testKernelLauncher(advectPPMX, sharedDataSize, m_density, m_stor0, m_dummyArraySky2, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		testKernelLauncher(advectPPMX, sharedDataSize, advectArray, m_outputArray, defaultVal, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		//advectPPMX <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_density, m_stor0, m_dummyArraySky2, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		//advectPPMX <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], advectArray, m_outputArray, defaultVal, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-
+		advectPPMX<<<gridDim, blockDim, sharedDataSize, simStream>>>(m_params.table, level, m_density, m_stor0, m_dummyArrayY2, m_envGrid.velfieldX, m_defaultVelX, m_neighbourData, m_GHeight, boundsVal, &m_subDtGrids[level], NONE);
+		advectPPMX<<<gridDim, blockDim, sharedDataSize, simStream>>>(m_params.table, level, advectArray, m_outputArray, defaultVal, m_envGrid.velfieldX, m_defaultVelX, m_neighbourData, m_GHeight, boundsVal, &m_subDtGrids[level], windDir);
+		//advectPPMX <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, m_density, m_stor0, m_dummyArrayY2, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
+		//advectPPMX <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, advectArray, m_outputArray, defaultVal, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
+		err = hipGetLastError();
+		if (err != hipSuccess) {
+			std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
+			assert(false);
+		}
 		//Divide to get them both up to speed
-		testKernelLauncher(divideValuesFull, 0, size, m_outputArray, m_stor0);
-		// TODO: argument depensd on grid size
-		testKernelLauncherType1(setToValue, 0, size, m_density, 1.0f, m_params.data[0].sizeZ, 0);
+		divideValues<<<gridDim, blockDim, 0, simStream>>>(m_params.table, level, m_outputArray, m_stor0);
+		setToValue<<<gridDim, blockDim, 0, simStream>>>(m_params.table, level, m_density, 1.0f, false, false);
 		//divideValuesFull <<<m_gridDim, m_blockDim, 0, simStream >>> (size, m_outputArray, m_stor0);
-		//setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_density, 1.0f, m_params.data[0].sizeZ, 0);
+		//setToValueManual <<<m_params.table.grid[0].sizeY, m_params.table.grid[0].sizeX, 0, simStream >>> (size, m_density, 1.0f, m_params.table.grid[0].sizeZ, 0);
 
 		//------------------------------ 0.5 Y -----------------------------------
-
+		err = hipGetLastError();
+		if (err != hipSuccess) {
+			std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
+			assert(false);
+		}
 		//Switch blocks and threads around (x and y are swapped)
 		//Also input and output are swapped because of previous result
-		testKernelLauncher(advectPPMY, sharedDataSize, m_density, m_stor0, m_dummyArraySky2, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		testKernelLauncher(advectPPMY, sharedDataSize, m_outputArray, advectArray, defaultVal, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		//advectPPMY <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_density, m_stor0, m_dummyArraySky2, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		//advectPPMY <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_outputArray, advectArray, defaultVal, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-
+		advectPPMY << <gridDim, blockDim, sharedDataSize, simStream >> > (m_params.table, level, m_density, m_stor0, m_dummyArrayY2, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, &m_subDtGrids[level], NONE);
+		err = hipGetLastError();
+		if (err != hipSuccess) {
+			std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
+			assert(false);
+		}
+		advectPPMY << <gridDim, blockDim, sharedDataSize, simStream >> > (m_params.table, level, m_outputArray, advectArray, defaultVal, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, &m_subDtGrids[level], windDir);
+		//advectPPMY <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, m_density, m_stor0, m_dummyArrayY2, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
+		//advectPPMY <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, m_outputArray, advectArray, defaultVal, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
+		err = hipGetLastError();
+		if (err != hipSuccess) {
+			std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
+			assert(false);
+		}
 		//Divide to get them both up to speed
-		testKernelLauncher(divideValuesFull, 0, size, advectArray, m_stor0);
-		testKernelLauncherType1(setToValue, 0, size, m_density, 1.0f, m_params.data[0].sizeZ, 0);
+		divideValues << <gridDim, blockDim, 0, simStream >> > (m_params.table, level, advectArray, m_stor0);
+		setToValue << <gridDim, blockDim, 0, simStream >> > (m_params.table, level, m_density, 1.0f, false, false);
 		//divideValuesFull <<<m_gridDim, m_blockDim, 0, simStream >>> (size, advectArray, m_stor0);
-		//setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_density, 1.0f, m_params.data[0].sizeZ, 0);
+		//setToValueManual <<<m_params.table.grid[0].sizeY, m_params.table.grid[0].sizeX, 0, simStream >>> (size, m_density, 1.0f, m_params.table.grid[0].sizeZ, 0);
 
 		//------------------------------ 1.0 Z -----------------------------------
 
-		testKernelLauncher(advectPPMZ, sharedDataSize, m_density, m_stor0, m_dummyArraySky2, m_envGrid.velfieldZ, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		testKernelLauncher(advectPPMZ, sharedDataSize, advectArray, m_outputArray, defaultVal, m_envGrid.velfieldZ, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		//advectPPMZ <<<m_gridDim, m_blockDim, 0, simStream >>> (m_params.data[0], m_density, m_stor0, m_dummyArraySky2, m_envGrid.velfieldZ, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		//advectPPMZ <<<m_gridDim, m_blockDim, 0, simStream >>> (m_params.data[0], advectArray, m_outputArray, defaultVal, m_envGrid.velfieldZ, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
+		advectPPMZ << <gridDim, blockDim, 0, simStream >> > (m_params.table, level, m_density, m_stor0, m_dummyArrayY2, m_envGrid.velfieldZ, m_defaultVelZ, m_neighbourData, m_GHeight, boundsVal, &m_subDtGrids[level], NONE);
+		advectPPMZ << <gridDim, blockDim, 0, simStream >> > (m_params.table, level, advectArray, m_outputArray, defaultVal, m_envGrid.velfieldZ, m_defaultVelZ, m_neighbourData, m_GHeight, boundsVal, &m_subDtGrids[level], windDir);
+		//advectPPMZ <<<m_gridDim, m_blockDim, 0, simStream >>> (m_params.table, 0, m_density, m_stor0, m_dummyArrayY2, m_envGrid.velfieldZ, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
+		//advectPPMZ <<<m_gridDim, m_blockDim, 0, simStream >>> (m_params.table, 0, advectArray, m_outputArray, defaultVal, m_envGrid.velfieldZ, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
 
-		testKernelLauncher(divideValuesFull, 0, size, m_outputArray, m_stor0);
-		testKernelLauncherType1(setToValue, 0, size, m_density, 1.0f, m_params.data[0].sizeZ, 0);
+		divideValues << <gridDim, blockDim, 0, simStream >> > (m_params.table, level, m_outputArray, m_stor0);
+		setToValue << <gridDim, blockDim, 0, simStream >> > (m_params.table, level, m_density, 1.0f, false, false);
 		//divideValuesFull <<<m_gridDim, m_blockDim, 0, simStream >>> (size, m_outputArray, m_stor0);
-		//setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_density, 1.0f, m_params.data[0].sizeZ, 0);
+		//setToValueManual <<<m_params.table.grid[0].sizeY, m_params.table.grid[0].sizeX, 0, simStream >>> (size, m_density, 1.0f, m_params.table.grid[0].sizeZ, 0);
 
 		//------------------------------ 0.5 Y -----------------------------------
 
-		testKernelLauncher(advectPPMY, sharedDataSize, m_density, m_stor0, m_dummyArraySky2, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		testKernelLauncher(advectPPMY, sharedDataSize, m_outputArray, advectArray, defaultVal, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		//advectPPMY <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_density, m_stor0, m_dummyArraySky2, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		//advectPPMY <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_outputArray, advectArray, defaultVal, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
+		advectPPMY << <gridDim, blockDim, sharedDataSize, simStream >> > (m_params.table, level, m_density, m_stor0, m_dummyArrayY2, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, &m_subDtGrids[level], NONE);
+		advectPPMY << <gridDim, blockDim, sharedDataSize, simStream >> > (m_params.table, level, m_outputArray, advectArray, defaultVal, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, &m_subDtGrids[level], windDir);
+		//advectPPMY <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, m_density, m_stor0, m_dummyArrayY2, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
+		//advectPPMY <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, m_outputArray, advectArray, defaultVal, m_envGrid.velfieldY, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
 
-		testKernelLauncher(divideValuesFull, 0, size, advectArray, m_stor0);
-		testKernelLauncherType1(setToValue, 0, size, m_density, 1.0f, m_params.data[0].sizeZ, 0);
+		divideValues << <gridDim, blockDim, 0, simStream >> > (m_params.table, level, advectArray, m_stor0);
+		setToValue << <gridDim, blockDim, 0, simStream >> > (m_params.table, level, m_density, 1.0f, false, false);
 		//divideValuesFull<<<m_gridDim, m_blockDim, 0, simStream>>>(size, advectArray, m_stor0);
-		//setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_density, 1.0f, m_params.data[0].sizeZ, 0);
+		//setToValueManual <<<m_params.table.grid[0].sizeY, m_params.table.grid[0].sizeX, 0, simStream >>> (size, m_density, 1.0f, m_params.table.grid[0].sizeZ, 0);
 
 		//------------------------------ 0.5 X -----------------------------------
 		
-		testKernelLauncher(advectPPMX, sharedDataSize, m_density, m_stor0, m_dummyArraySky2, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		testKernelLauncher(advectPPMX, sharedDataSize, advectArray, m_outputArray, defaultVal, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		//advectPPMX <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_density, m_stor0, m_dummyArraySky2, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
-		//advectPPMX <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], advectArray, m_outputArray, defaultVal, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
+		advectPPMX << <gridDim, blockDim, sharedDataSize, simStream >> > (m_params.table, level, m_density, m_stor0, m_dummyArrayY2, m_envGrid.velfieldX, m_defaultVelX, m_neighbourData, m_GHeight, boundsVal, &m_subDtGrids[level], NONE);
+		advectPPMX << <gridDim, blockDim, sharedDataSize, simStream >> > (m_params.table, level, advectArray, m_outputArray, defaultVal, m_envGrid.velfieldX, m_defaultVelX, m_neighbourData, m_GHeight, boundsVal, &m_subDtGrids[level], windDir);
+		//advectPPMX <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, m_density, m_stor0, m_dummyArrayY2, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
+		//advectPPMX <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.table, 0, advectArray, m_outputArray, defaultVal, m_envGrid.velfieldX, m_neighbourData, m_GHeight, boundsVal, m_singleStor0);
 		
-		testKernelLauncher(divideValuesFull, 0, size, m_outputArray, m_stor0);
-		testKernelLauncherType1(setToValue, 0, size, m_density, 1.0f, m_params.data[0].sizeZ, 0);
+		divideValues << <gridDim, blockDim, 0, simStream >> > (m_params.table, level, m_outputArray, m_stor0);
+		setToValue << <gridDim, blockDim, 0, simStream >> > (m_params.table, level, m_density, 1.0f, false, false);
 		//divideValuesFull<<<m_gridDim, m_blockDim, 0, simStream>>>(size, m_outputArray, m_stor0);
-		//setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_density, 1.0f, m_params.data[0].sizeZ, 0);
+		//setToValueManual <<<m_params.table.grid[0].sizeY, m_params.table.grid[0].sizeX, 0, simStream >>> (size, m_density, 1.0f, m_params.table.grid[0].sizeZ, 0);
 
 		//Switch over input and output for our next iteration or return result.
-		hipMemcpyAsync(advectArray, m_outputArray, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+		hipMemcpyAsync(&advectArray[m_params.table.grid[level].idxOffset], &m_outputArray[m_params.table.grid[level].idxOffset], m_params.table.grid[level].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
 
 		hipGraphExec_t newGraphExec;
 		hipStreamEndCapture(simStream, &inputGraph);
 		hipGraphInstantiateWithFlags(&newGraphExec, inputGraph, 0);
 		hipGraphDestroy(inputGraph);
-		m_advectExecutionGraphs[advectArray] = reinterpret_cast<hipGraphExec*>(newGraphExec); // Add new graph
+		m_advectExecutionGraphs[(std::pair(advectArray, level))] = reinterpret_cast<hipGraphExec*>(newGraphExec); // Add new graph
 
 		// Check error
-		hipError_t err = hipGetLastError();
+		hipStreamSynchronize(simStream);
+		err = hipGetLastError();
 		if (err != hipSuccess) {
 			std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
 			assert(false);
@@ -1082,45 +1170,42 @@ void environmentGPU::initAdvectPPMWGPUGraph(float* advectArray, const float* def
 	}
 }
 
-void environmentGPU::advectPrecip(float* array, const int fallVelType, const float dt)
+void environmentGPU::advectPrecip(float* array, const int fallVelType)
 {
 	// Substeps based on highest courant number
 	// This is to make sure that the advecting value can not pass over 1 cell, for example:
 	// If velocity is too high, the value actually never passes this cell in one time frame but passes over.
 	// To fix this we use sub-steps.
 
-	//Guesses since we don't have access to speeds
-	float maxVel = fallVelType == 0 ? 5.0f : (fallVelType == 1 ? 1.0f : 8.0f);
-
-
-	const float C = maxVel * dt / m_params.data[0].voxelSize;
-	const float MAXSUBSTEPS = 100;
-	const int subSteps = int(fminf(ceilf(fabsf(C)), MAXSUBSTEPS));
-	const float dtSub = dt / subSteps;
-
 	//Advect precip for the substeps.
-	for (int i = 0; i < subSteps; i++)
+	for (int i = 0; i < m_params.table.grids; i++)
 	{
-		// Psst, we swapped the X and Y around since we are only interested in the Y values per block
-		advectPrecipGPU<<<m_gridDim, m_blockDim, 0, simStream >>>(m_params.data[0], m_GHeight, array, m_neighbourData, m_envGrid.potTemp, m_envGrid.Qv, m_envGrid.pressure, m_groundGrid.P, fallVelType, dtSub);
-		//hipDeviceSynchronize();
+		dim3 gridDim = dim3(m_params.dataLaunch[i].gridDimX, m_params.dataLaunch[i].gridDimY, m_params.dataLaunch[i].gridDimZ);
+		dim3 blockDim = dim3(m_params.dataLaunch[i].blockDimX, m_params.dataLaunch[i].blockDimY, m_params.dataLaunch[i].blockDimZ);
+
+		for (int s = 0; s < m_subStepsGrids[i]; s++)
+		{
+			advectPrecipGPU<<<gridDim, blockDim, 0, simStream>>>(m_params.table, 0, m_GHeight, array, m_neighbourData, m_envGrid.potTemp, m_envGrid.Qv, m_envGrid.pressure, m_groundGrid.P, fallVelType, &m_subDtGrids[i]);
+		}
 	}
 }
 
 void environmentGPU::pressureProject(const float dt)
 {
-	const int sharedDataSize = (m_blockDim.x + 2) * (m_blockDim.y + 2) * sizeof(float);
+	multiGridKernelLauncherY(setToValue, 0, m_dummyArrayY2, 1.0f, false, true);
 
-	int3 size = make_int3(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ);
-	setToValue <<<1, m_params.data[0].sizeY, 0, simStream >>> (size, m_dummyArraySky2, 1.0f, 1, 0);
+	// Update relaxation zone already.
+	multiGridKernelLauncher(updateRelaxZone, 1, m_densityAir, m_dummyArrayY2, m_neighbourData, BOUNDSTEMP, NONE);
+	multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.velfieldX, m_defaultVelX, m_neighbourData, BOUNDSVELXZ, RIGHT);
+	multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.velfieldY, nullptr, m_neighbourData, BOUNDSVELY, UP);
+	multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.velfieldZ, m_defaultVelX, m_neighbourData, BOUNDSVELXZ, FORWARD);
+
 
 	//Should not be needed if handled correctly in advection and other velocity updates?
-	resetVelPressProj <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_neighbourData, m_envGrid.velfieldX, m_envGrid.velfieldY, m_envGrid.velfieldZ);
-	//hipDeviceSynchronize();
+	multiGridKernelLauncherY(resetVelPressProj, 0, m_GHeight, m_neighbourData, m_envGrid.velfieldX, m_defaultVelX, m_envGrid.velfieldY, m_envGrid.velfieldZ, m_defaultVelZ);
 
 	//Initialize A and precon every frame due to changed based on density
-	initAMatrix <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_GHeight, m_A, m_neighbourData, m_densityAir, m_dummyArraySky2);
-	//hipDeviceSynchronize();
+	multiGridKernelLauncher(initAMatrix, 1, m_GHeight, m_A, m_neighbourData, m_densityAir, m_dummyArrayY2);
 
 	//cudaFuncAttributes attr;
 	//cudaFuncGetAttributes(&attr, initAMatrix);
@@ -1133,31 +1218,27 @@ void environmentGPU::pressureProject(const float dt)
 		assert(false);
 	}
 
-
-	initPrecon <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_precon, m_A);
-	//hipDeviceSynchronize();
+	multiGridKernelLauncher(initPrecon, 0, m_GHeight, m_precon, m_A);
 
 	//Actual pressure project
 	calculatePressureProject(dt);
 
-	//Set new density
-	updatePressure <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_envGrid.pressure, m_outputArray);
-
-	initDensity <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_densityAir, m_envGrid.potTemp, m_envGrid.pressure, m_envGrid.Qv, m_groundGrid.P);
-	//hipDeviceSynchronize();
+	// Update the pressure and set new density
+	multiGridKernelLauncher(updatePressure, 0, m_GHeight, m_envGrid.pressure, m_outputArray);
+	multiGridKernelLauncher(initDensity, 0, m_GHeight, m_densityAir, m_envGrid.potTemp, m_envGrid.pressure, m_envGrid.Qv, m_groundGrid.P);
 
 
 	//Debug
 	//Game.Editor().setDebugValueNum(m_outputArray, 2);
-	//hipDeviceSynchronize();
 	err = hipGetLastError();
 	if (err != hipSuccess) {
 		std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
 		assert(false);
 	}
+
 	//Apply calculate pressure to velocity field
-	applyPresProjGPU <<<m_gridDim, m_blockDim, 0, simStream >>> (m_params.data[0], m_GHeight, m_outputArray, m_neighbourData, m_envGrid.velfieldX, m_envGrid.velfieldY, m_envGrid.velfieldZ,
-		m_densityAir, m_envGrid.pressure, dt, m_stor0);
+	multiGridKernelLauncher(applyPresProjGPU, 0, m_GHeight, m_outputArray, m_neighbourData, m_envGrid.velfieldX, m_envGrid.velfieldY, m_envGrid.velfieldZ,
+														m_densityAir, m_envGrid.pressure, dt, m_stor0);
 	//hipDeviceSynchronize();
 
 	//Game.Editor().setDebugValueNum(m_stor0, 1);
@@ -1173,41 +1254,32 @@ void environmentGPU::calculatePressureProject(const float )
 {	
 	//const float tolValue = 1e-5f;
 	const int MAXITERATION = 50;
-	float maxr = 0.0f;
-	const int sharedDataSize = (m_blockDim.x + 2) * (m_blockDim.y + 2) * sizeof(float);
-	const int sharedDataSizeNoHalo = m_blockDim.x * m_blockDim.y * sizeof(float);
+	//float maxr = 0.0f;
 
 	//m_stor0 = divergence
 	//m_stor1 = z
 	//m_stor2 = s
+	
 	//Reset values
-	hipMemsetAsync(m_stor0, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_stor1, 0, m_params.data[0].size * sizeof(float), simStream);
-	hipMemsetAsync(m_stor2, 0, m_params.data[0].size * sizeof(float), simStream);
+	hipMemsetAsync(m_stor0, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_stor1, 0, m_params.table.totalSize * sizeof(float), simStream);
+	hipMemsetAsync(m_stor2, 0, m_params.table.totalSize * sizeof(float), simStream);
 	// If ground changed we do not want to use previous guess since that is all wrong
-	if (m_groundChanged) hipMemsetAsync(m_outputArray, 0, m_params.data[0].size * sizeof(float), simStream);
-	else hipMemcpyAsync(m_outputArray, m_storPres, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream); // Starting with previous result
+	if (m_groundChanged) hipMemsetAsync(m_outputArray, 0, m_params.table.totalSize * sizeof(float), simStream);
+	else hipMemcpyAsync(m_outputArray, m_storPres, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream); // Starting with previous result
 	hipMemsetAsync(m_singleStor0, 0, sizeof(float), simStream);
 	hipMemsetAsync(m_sigma0, 0, sizeof(float), simStream);
 	hipMemsetAsync(m_sigma1, 0, sizeof(float), simStream);
 
-	hipStreamSynchronize(simStream);
-
 	//Divergence
-	calculateDivergenceGPU <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_GHeight, m_stor0, m_neighbourData, m_envGrid.velfieldX, m_envGrid.velfieldY, m_envGrid.velfieldZ, m_densityAir, m_oldDensityAir, m_dummyArraySky2);
-	//hipDeviceSynchronize();
-	
+	multiGridKernelLauncher(calculateDivergenceGPU, 1, m_GHeight, m_stor0, m_neighbourData, m_envGrid.velfieldX, m_defaultVelX, m_envGrid.velfieldY, m_envGrid.velfieldZ, m_defaultVelZ, m_densityAir, m_oldDensityAir, m_dummyArrayY2);	
 
 	if (!m_groundChanged)
 	{
 		// Set initial residual vector guess r = d - Ap
-		applyAGPU <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_stor1, m_storPres, m_neighbourData, m_A);
-		subtractArrayFull <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (make_int3(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ), m_stor0, m_stor1);
+		multiGridKernelLauncher(applyAGPU, 1, m_stor1, m_storPres, m_neighbourData, m_A);
+		multiGridKernelLauncher(subtractArray, 1, m_stor0, m_stor1);
 	}
-
-	//cudaFuncAttributes attr;
-	//cudaFuncGetAttributes(&attr, calculateDivergenceGPU);
-	//printf("Registers used in kernel per thread: %d\n", attr.numRegs);
 
 	hipError_t err = hipGetLastError();
 	if (err != hipSuccess) {
@@ -1220,22 +1292,20 @@ void environmentGPU::calculatePressureProject(const float )
 	//hipDeviceSynchronize();
 	//Game.Editor().setDebugValueNum(m_stor0, 2, simStream);
 
-	//Check max divergence
-	dim3 shortBlockDim = m_blockDim;
-	shortBlockDim.z = 1;
-	getMaxDivergence <<<m_gridDim, shortBlockDim, sharedDataSizeNoHalo, simStream >>> (m_params.data[0], m_GHeight, m_singleStor0, m_stor0);
-	//hipDeviceSynchronize();
-	hipMemcpyAsync(&maxr, m_singleStor0, sizeof(float), hipMemcpyDeviceToHost, simStream);
-	hipStreamSynchronize(simStream); // Synchronize host copy
-	if (maxr == 0.0f) return;
+	//Check max divergence (Not really needed)
+	//dim3 shortBlockDim = m_blockDim;
+	//shortBlockDim.z = 1;
+	//getMaxValue <<<m_gridDim, shortBlockDim, sharedDataSizeNoHalo, simStream >>> (m_params.table, 0, m_GHeight, m_singleStor0, m_stor0);
+	////hipDeviceSynchronize();
+	//hipMemcpyAsync(&maxr, m_singleStor0, sizeof(float), hipMemcpyDeviceToHost, simStream);
+	//hipStreamSynchronize(simStream); // Synchronize host copy
+	//if (maxr == 0.0f) return;
 	//printf("init r value: %e\n", maxr);
 
-	applyPreconditionerGPU <<<m_gridDim, m_blockDim, 0, simStream >>> (m_params.data[0], m_GHeight, m_stor1, m_precon, m_stor0, m_A);
-	//hipDeviceSynchronize();
+	multiGridKernelLauncher(applyPreconditionerGPU, 0, m_GHeight, m_stor1, m_precon, m_stor0, m_A);
+	hipMemcpyAsync(m_stor2, m_stor1, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+	multiGridKernelLauncherNoHalo(dotProductGPU, 1, m_GHeight, m_sigma0, m_stor1, m_stor0);
 
-
-	hipMemcpyAsync(m_stor2, m_stor1, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
-	dotProductGPU <<<m_gridDim, m_blockDim, sharedDataSizeNoHalo, simStream >>> (m_params.data[0], m_GHeight, m_sigma0, m_stor1, m_stor0);
 	//hipDeviceSynchronize();
 
 	// Check if we need to initialize the graph
@@ -1259,7 +1329,7 @@ void environmentGPU::calculatePressureProject(const float )
 
 		////Check max divergence
 		//cudaMemset(m_singleStor0, 0, sizeof(float));
-		//getMaxDivergence <<<m_gridDim, m_blockDim, sharedDataSizeNoHalo >>> (m_singleStor0, m_stor0);
+		//getMaxValue <<<m_gridDim, m_blockDim, sharedDataSizeNoHalo >>> (m_singleStor0, m_stor0);
 		////hipDeviceSynchronize();
 		////cudaMemcpy(&maxr, m_singleStor0, sizeof(float), cudaMemcpyDeviceToHost);
 		////if (maxr <= tolValue)
@@ -1287,7 +1357,7 @@ void environmentGPU::calculatePressureProject(const float )
 
 	// Check r
 	//cudaMemsetAsync(m_singleStor0, 0, sizeof(float), stream1);
-	//getMaxDivergence <<<m_gridDim, m_blockDim, sharedDataSizeNoHalo, stream1 >>> (m_singleStor0, m_stor0);
+	//getMaxValue <<<m_gridDim, m_blockDim, sharedDataSizeNoHalo, stream1 >>> (m_singleStor0, m_stor0);
 	//////hipDeviceSynchronize();
 	//cudaMemcpyAsync(&maxr, m_singleStor0, sizeof(float), cudaMemcpyDeviceToHost, stream1);
 	//printf("r value: %e\n", maxr);
@@ -1296,7 +1366,7 @@ void environmentGPU::calculatePressureProject(const float )
 	//Game.Editor().setDebugValueNum(m_outputArray, 1);
 
 	// Set our next initial pressure guess. 
-	hipMemcpyAsync(m_storPres, m_outputArray, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+	hipMemcpyAsync(m_storPres, m_outputArray, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToDevice, simStream);
 	
 	//printf("Max iterations reached!\n");
 }
@@ -1305,20 +1375,18 @@ void environmentGPU::initPressureProjectGraph()
 {
     if (!m_pressureprojectExecutionGraph)
     {
-        const int sharedDataSize = (m_blockDim.x + 2) * (m_blockDim.y + 2) * sizeof(float);
-        const int sharedDataSizeNoHalo = m_blockDim.x * m_blockDim.y * sizeof(float);
 
 		// Use graphs to get rid of the overhaul between kernel launches
         // We only need to initialize the graph ones, afterwards we can reuse the graph.
         hipGraph_t inputGraph;
         hipStreamBeginCapture(simStream, hipStreamCaptureModeGlobal);
 
-        applyAGPU<<<m_gridDim, m_blockDim, sharedDataSize, simStream>>>(m_params.data[0], m_stor1, m_stor2, m_neighbourData, m_A);
-        dotProductGPU<<<m_gridDim, m_blockDim, sharedDataSizeNoHalo, simStream>>>(m_params.data[0], m_GHeight, m_sigma1, m_stor1, m_stor2);
-        updatePandDiv<<<m_gridDim, m_blockDim, 0, simStream>>>(m_params.data[0], m_GHeight, m_sigma0, m_sigma1, m_outputArray, m_stor0, m_stor2, m_stor1);
+		multiGridKernelLauncher(applyAGPU, 1, m_stor1, m_stor2, m_neighbourData, m_A);
+		multiGridKernelLauncherNoHalo(dotProductGPU, 1, m_GHeight, m_sigma1, m_stor1, m_stor2);
+		multiGridKernelLauncher(updatePandDiv, 0, m_GHeight, m_sigma0, m_sigma1, m_outputArray, m_stor0, m_stor2, m_stor1);
 
         // cudaMemsetAsync(m_singleStor0, 0, sizeof(float), simStream);
-        // getMaxDivergence <<<m_gridDim, m_blockDim, sharedDataSizeNoHalo, simStream >>> (m_singleStor0, m_stor0);
+        // getMaxValue <<<m_gridDim, m_blockDim, sharedDataSizeNoHalo, simStream >>> (m_singleStor0, m_stor0);
         ////hipDeviceSynchronize();
         // cudaMemcpyAsync(&maxr, m_singleStor0, sizeof(float), cudaMemcpyDeviceToHost, simStream);
         // if (maxr <= tolValue)
@@ -1327,10 +1395,10 @@ void environmentGPU::initPressureProjectGraph()
         //	//return;
         // }
 
-        applyPreconditionerGPU<<<m_gridDim, m_blockDim, 0, simStream>>>(m_params.data[0], m_GHeight, m_stor1, m_precon, m_stor0, m_A);
+		multiGridKernelLauncher(applyPreconditionerGPU, 0, m_GHeight, m_stor1, m_precon, m_stor0, m_A);
         hipMemsetAsync(m_sigma1, 0, sizeof(float), simStream);
-        dotProductGPU<<<m_gridDim, m_blockDim, sharedDataSizeNoHalo, simStream>>>(m_params.data[0], m_GHeight, m_sigma1, m_stor1, m_stor0);
-        endIteration<<<m_gridDim, m_blockDim, 0, simStream>>>(m_params.data[0], m_GHeight, m_sigma0, m_sigma1, m_stor2, m_stor1);
+		multiGridKernelLauncherNoHalo(dotProductGPU, 1, m_GHeight, m_sigma1, m_stor1, m_stor0);
+		multiGridKernelLauncher(endIteration, 0, m_GHeight, m_sigma0, m_sigma1, m_stor2, m_stor1);
         hipMemsetAsync(m_sigma1, 0, sizeof(float), simStream);
 
         hipStreamEndCapture(simStream, &inputGraph);
@@ -1356,28 +1424,21 @@ float environmentGPU::irridianceGPU()
 
 void environmentGPU::groundCoverageFactor()
 {
-	calculateCloudCoverGPU <<<m_params.data[0].sizeZ, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_dummyArrayGround, m_envGrid.Qc, m_envGrid.Qw, m_GHeight);
+	multiGridKernelLauncherGround(calculateCloudCoverGPU, 0, m_dummyArrayGround, m_envGrid.Qc, m_envGrid.Qw, m_GHeight);
 }
 
-void environmentGPU::updateGroundTemps(const float dt, const float speed, const float irridiance)
+void environmentGPU::updateGroundTemps(const float irridiance)
 {
-	calculateGroundTempGPU <<<m_params.data[0].sizeZ, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_groundGrid.T, dt * speed, irridiance, m_dummyArrayGround);
+	multiGridKernelLauncherGround(calculateGroundTempGPU, 0, m_groundGrid.T, irridiance, m_dummyArrayGround);
 }
 
-void environmentGPU::calculateBuoyancy(const float )
+void environmentGPU::calculateBuoyancy()
 {
-	// Neumann, since we will just use the current temp but divide by 2, meaning we don't actually use outside or ground
-	const int sharedDataSize = (m_blockDim.x + 2) * (m_blockDim.y + 2) * sizeof(float) * 2;
+	multiGridKernelLauncher(buoyancyGPU, 2, m_GHeight, m_envGrid.velfieldY, m_neighbourData, m_envGrid.potTemp, m_envGrid.Qv, m_envGrid.Qr, m_envGrid.Qs, m_envGrid.Qi,
+		m_isentropicTemp, m_isentropicVapor, m_envGrid.pressure, m_groundGrid.P, m_stor0);
 
-	buoyancyGPU <<<m_gridDim, m_blockDim, sharedDataSize, simStream >>> (m_params.data[0], m_GHeight, m_envGrid.velfieldY, m_neighbourData, m_envGrid.potTemp, m_envGrid.Qv, m_envGrid.Qr, m_envGrid.Qs, m_envGrid.Qi, m_isentropicTemp, m_isentropicVapor, m_envGrid.pressure, m_groundGrid.P, m_stor0);
-	hipStreamSynchronize(simStream);
-	//Set debug
-     m_debugArray1 = m_stor0;
-
-	//cudaFuncAttributes attr;
-	//cudaFuncGetAttributes(&attr, buoyancyGPU);
-	//printf("Registers used in kernel per thread: %d\n", attr.numRegs);
-
+	//Set debug array
+	hipMemcpyAsync(m_debugArray1, m_stor0, m_params.table.totalSize * sizeof(float), cudaMemcpyDeviceToDevice, simStream);
 
 	hipError_t err = hipGetLastError();
 	if (err != hipSuccess) {
@@ -1385,6 +1446,77 @@ void environmentGPU::calculateBuoyancy(const float )
 		std::cerr << "Cuda error: " << hipGetErrorString(err) << std::endl;
 		assert(false);
 	}
+}
+
+void environmentGPU::calculateMaxVelocity()
+{
+	hipMemsetAsync(m_storGrid3, 0, m_params.table.grids * sizeof(float), simStream);
+	multiGridKernelLauncherNoHalo(getMaxValue, 1, m_GHeight, m_envGrid.velfieldX, m_storGrid3);
+	multiGridKernelLauncherNoHalo(getMaxValue, 1, m_GHeight, m_envGrid.velfieldY, m_storGrid3);
+	multiGridKernelLauncherNoHalo(getMaxValue, 1, m_GHeight, m_envGrid.velfieldZ, m_storGrid3);
+	hipMemcpyAsync(m_maxVelGrids, m_storGrid3, m_params.table.grids * sizeof(float), hipMemcpyDeviceToHost, simStream);
+	// Say we finished with our max velocity update so the next time we can update the host side with (hopefully) no delay
+	hipEventRecord(reinterpret_cast<hipEvent_t>(m_maxVelEvent), simStream);
+}
+
+void environmentGPU::updateSubSteps(const float dt, const float speed)
+{
+	// Substeps based on highest courant number
+	// This is to make sure that the advecting value can not pass over 1 cell, for example:
+	// If velocity is too high, the value actually never passes this cell in one time frame but passes over.
+	// To fix this we use sub-steps.
+
+	// If not yet initialized, we do have to wait.
+	if (!m_maxVelInit)
+	{
+		calculateMaxVelocity();
+		m_maxVelInit = true;
+	}
+
+	// Wait for the previous max vel to finish, though, it should be finished by now
+	// This means our host values are written down and we can access them
+	hipEventSynchronize(reinterpret_cast<hipEvent_t>(m_maxVelEvent));
+
+	float dtSubs[MAXGRIDRESOLUTIONS];
+	const float safetyMax = 1.25f; // We use previous max velocity, so we apply a safety multiplier. 
+
+	for (int i = 0; i < m_params.table.grids; i++)
+	{
+		const float C = (m_maxVelGrids[i] * safetyMax + 1e-6f) * dt / m_params.table.grid[i].voxelSize;
+		const float MAXSUBSTEPS = 100;
+
+		m_subStepsGrids[i] = int(fminf(ceilf(fabsf(C)), MAXSUBSTEPS));
+		dtSubs[i] = dt / (m_subStepsGrids[i] + 1e-32f);
+		if (C > 25)
+		{
+			printf("WARNING: Courant number is high: %f, increase size of voxels or decrease timesteps, %f, %i\n", C, dtSubs[i], m_subStepsGrids[i]);
+		}
+		hipMemcpyAsync(m_subDtGrids, dtSubs, m_params.table.grids * sizeof(float), hipMemcpyHostToDevice, simStream);
+	}
+
+	calculateMaxVelocity();
+}
+
+void environmentGPU::updateRelaxationZone()
+{
+	//multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.Qv, m_isentropicVapor, m_neighbourData, BOUNDSVAPOR, NONE);
+	//multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.Qw, nullptr, m_neighbourData, BOUNDSMIXINGRATIOS, NONE);
+	//multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.Qc, nullptr, m_neighbourData, BOUNDSMIXINGRATIOS, NONE);
+	//multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.Qr, nullptr, m_neighbourData, BOUNDSMIXINGRATIOS, NONE);
+	//multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.Qs, nullptr, m_neighbourData, BOUNDSMIXINGRATIOS, NONE);
+	//multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.Qi, nullptr, m_neighbourData, BOUNDSMIXINGRATIOS, NONE);
+	multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.potTemp, m_isentropicTemp, m_neighbourData, BOUNDSTEMP, NONE);
+	//multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.velfieldX, m_defaultVelX, m_neighbourData, BOUNDSVELXZ, RIGHT);
+	//multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.velfieldY, nullptr, m_neighbourData, BOUNDSVELY, UP);
+	//multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.velfieldZ, m_defaultVelX, m_neighbourData, BOUNDSVELXZ, FORWARD);
+	//multiGridKernelLauncher(updateRelaxZone, 1, m_envGrid.pressure, m_defaultPressure, m_neighbourData, BOUNDSPRESPROJ, NONE);
+
+	multiGridKernelLauncherGround(updateRelaxZoneGround, 1, m_groundGrid.Qrs, 0.001f, NEUMANN);
+	multiGridKernelLauncherGround(updateRelaxZoneGround, 1, m_groundGrid.Qgr, 0.0f, DIRICHLET);
+	multiGridKernelLauncherGround(updateRelaxZoneGround, 1, m_groundGrid.Qgs, 0.0f, DIRICHLET);
+	multiGridKernelLauncherGround(updateRelaxZoneGround, 1, m_groundGrid.Qgi, 0.0f, DIRICHLET);
+	multiGridKernelLauncherGround(updateRelaxZoneGround, 1, m_groundGrid.P, 1000.0f, CUSTOM);
+	multiGridKernelLauncherGround(updateRelaxZoneGround, 1, m_groundGrid.T, 273.15f, CUSTOM);
 }
 
 bool environmentGPU::isGround(int x, int y)
@@ -1439,16 +1571,17 @@ float* environmentGPU::getParamArray(parameter type)
 void environmentGPU::updateOutOfSyncGround()
 {
 	//First set all data back that was in the ground before
-	compareAndResetValuesOutGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_dummyGHeight, m_isentropicTemp, m_isentropicVapor,
+	multiGridKernelLauncherGround(compareAndResetValuesOutGround, 0, m_GHeight, m_dummyGHeight, m_isentropicTemp, m_isentropicVapor,
 		m_envGrid.Qv, m_envGrid.Qw, m_envGrid.Qc, m_envGrid.Qr, m_envGrid.Qs, m_envGrid.Qi,
 		m_envGrid.potTemp, m_envGrid.velfieldX, m_envGrid.velfieldY, m_envGrid.velfieldZ, m_envGrid.pressure, m_defaultPressure);
 
 	//Then set the groundheight correct
-	hipMemcpyAsync(m_GHeight, m_dummyGHeight, m_params.data[0].sizeGround * sizeof(int), hipMemcpyDeviceToDevice, simStream);
+	hipMemcpyAsync(m_GHeight, m_dummyGHeight, m_params.table.totalGroundSize * sizeof(int), hipMemcpyDeviceToDevice, simStream);
 
 	//Update GPU values
 	resetGroundValues();
 
+	// We need to wait because we are setting host values based of this execution
 	hipStreamSynchronize(simStream);
 
 	hipError_t err = hipGetLastError();
@@ -1464,24 +1597,23 @@ void environmentGPU::updateOutOfSyncGround()
 void environmentGPU::resetGroundValues()
 {
 	//Reset values that are in ground
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.potTemp, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qv, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qw, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qc, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qr, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qs, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.Qi, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.velfieldX, m_GHeight);
-	resetValueInGround <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_envGrid.velfieldY, m_GHeight);
-	hipStreamSynchronize(simStream);
+	multiGridKernelLauncherGround(resetValueInGround, 0, m_envGrid.potTemp, m_GHeight);
+	multiGridKernelLauncherGround(resetValueInGround, 0, m_envGrid.Qv, m_GHeight);
+	multiGridKernelLauncherGround(resetValueInGround, 0, m_envGrid.Qw, m_GHeight);
+	multiGridKernelLauncherGround(resetValueInGround, 0, m_envGrid.Qc, m_GHeight);
+	multiGridKernelLauncherGround(resetValueInGround, 0, m_envGrid.Qr, m_GHeight);
+	multiGridKernelLauncherGround(resetValueInGround, 0, m_envGrid.Qs, m_GHeight);
+	multiGridKernelLauncherGround(resetValueInGround, 0, m_envGrid.Qi, m_GHeight);
+	multiGridKernelLauncherGround(resetValueInGround, 0, m_envGrid.velfieldX, m_GHeight);
+	multiGridKernelLauncherGround(resetValueInGround, 0, m_envGrid.velfieldY, m_GHeight);
 
-	computeNeighbourGPU <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_neighbourData);
-	computeIsenTempGroundGPU <<<m_params.data[0].sizeZ, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_groundGrid.T, m_isentropicTemp, m_groundGrid.P, m_envGrid.pressure, m_GHeight);
+	multiGridKernelLauncher(computeNeighbourGPU, 0, m_GHeight, m_neighbourData);
+	multiGridKernelLauncherGround(computeIsenTempGroundGPU, 0, m_groundGrid.T, m_isentropicTemp, m_groundGrid.P, m_envGrid.pressure, m_GHeight);
 }
 
 void environmentGPU::prepareBrushGPU(parameter paramType, const float brushSize, const glm::ivec3 mousePos, const float brushSmoothnes, const float dt, const float brushIntensity, const float applyValue, const glm::vec3 valueDir, const bool groundErase)
 {
-	hipMemcpyAsync(m_dummyGHeight, m_GHeight, m_params.data[0].sizeGround * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+	hipMemcpyAsync(m_dummyGHeight, m_GHeight, m_params.table.grid[0].sizeGround * sizeof(float), hipMemcpyDeviceToDevice, simStream);
 	bool changedGround = false;
 	hipMemsetAsync(m_storBool, 0, sizeof(bool), simStream);
 
@@ -1505,7 +1637,7 @@ void environmentGPU::prepareBrushGPU(parameter paramType, const float brushSize,
 	//Actually calculate where to put brush and apply brush values
 	float3 valueDirGPU = make_float3(valueDir.x, valueDir.y, valueDir.z);
 	int3 mousePosGPU = make_int3(mousePos.x, mousePos.y, mousePos.z);
-	applyBrushGPU <<<blocks, threads, 0, simStream >>> (m_params.data[0], m_GHeight, array, array2, array3, m_dummyGHeight, m_storBool, paramType, brushSize, mousePosGPU, brushSmoothnes, brushIntensity, applyValue, valueDirGPU, groundErase, dt);
+	applyBrushGPU <<<blocks, threads, 0, simStream >>> (m_params.table, 0, m_GHeight, array, array2, array3, m_dummyGHeight, m_storBool, paramType, brushSize, mousePosGPU, brushSmoothnes, brushIntensity, applyValue, valueDirGPU, groundErase, dt);
 	hipStreamSynchronize(simStream);
 
 	if (!m_updatingSimulation)
@@ -1537,7 +1669,7 @@ void environmentGPU::prepareBrushGPU(parameter paramType, const float brushSize,
 
 void environmentGPU::prepareSelectionGPU(parameter paramType, const glm::ivec3 minPos, const glm::ivec3 maxPos, const float applyValue, const glm::vec3 valueDir, const bool groundErase)
 {
-	hipMemcpyAsync(m_dummyGHeight, m_GHeight, m_params.data[0].sizeGround * sizeof(float), hipMemcpyDeviceToDevice, simStream);
+	hipMemcpyAsync(m_dummyGHeight, m_GHeight, m_params.table.grid[0].sizeGround * sizeof(float), hipMemcpyDeviceToDevice, simStream);
 	bool changedGround = false;
 	hipMemsetAsync(m_storBool, 0, sizeof(bool), simStream);
 
@@ -1569,7 +1701,7 @@ void environmentGPU::prepareSelectionGPU(parameter paramType, const glm::ivec3 m
 	float3 valueDirGPU = make_float3(valueDir.x, valueDir.y, valueDir.z);
 	int3 minPosGPU = make_int3(minPos.x, minPos.y, minPos.z);
 	int3 maxPosGPU = make_int3(maxPos.x, maxPos.y, maxPos.z);
-	applySelectionGPU <<<blocks, threads, 0, simStream >>> (m_params.data[0], m_GHeight, array, array2, array3, m_dummyGHeight, m_storBool, paramType, minPosGPU, maxPosGPU, applyValue, valueDirGPU, groundErase);
+	applySelectionGPU <<<blocks, threads, 0, simStream >>> (m_params.table, 0, m_GHeight, array, array2, array3, m_dummyGHeight, m_storBool, paramType, minPosGPU, maxPosGPU, applyValue, valueDirGPU, groundErase);
 
 	if (!m_updatingSimulation)
     {
@@ -1599,25 +1731,22 @@ void environmentGPU::prepareSelectionGPU(parameter paramType, const glm::ivec3 m
 
 void environmentGPU::resetParameterGPU(parameter paramType)
 {
-	int3 size = make_int3(m_params.data[0].sizeX, m_params.data[0].sizeY, m_params.data[0].sizeZ);
 
-	if (paramType == POTTEMP) setToDefault <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_envGrid.potTemp, m_isentropicTemp);
+	
+	if (paramType == POTTEMP) multiGridKernelLauncher(setToDefault, 0, m_GHeight, m_envGrid.potTemp, m_isentropicTemp);
 	if (paramType == WINDX || paramType == WINDY || paramType == WINDZ)
 	{
-		setToDefault <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_envGrid.velfieldX, m_defaultVelX);
-		setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_envGrid.velfieldY, 0.0f, m_params.data[0].sizeZ, 0);
-		setToDefault <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_envGrid.velfieldZ, m_defaultVelZ);
+		multiGridKernelLauncher(setToDefault, 0, m_GHeight, m_envGrid.velfieldX, m_defaultVelX);
+		multiGridKernelLauncher(setToValue, 0, m_envGrid.velfieldY, 0.0f, false, false);
+		multiGridKernelLauncher(setToDefault, 0, m_GHeight, m_envGrid.velfieldZ, m_defaultVelZ);
 	}
-	if (paramType == PRESSURE)
-	{
-		setToDefault <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_envGrid.pressure, m_defaultPressure);
-	}
-	if (paramType == QV) setToDefault <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (m_params.data[0], m_GHeight, m_envGrid.Qv, m_isentropicVapor);
-	if (paramType == QW) setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_envGrid.Qw, 0.0f, m_params.data[0].sizeZ, 0);
-	if (paramType == QC) setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_envGrid.Qc, 0.0f, m_params.data[0].sizeZ, 0);
-	if (paramType == QR) setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_envGrid.Qr, 0.0f, m_params.data[0].sizeZ, 0);
-	if (paramType == QS) setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_envGrid.Qs, 0.0f, m_params.data[0].sizeZ, 0);
-	if (paramType == QI) setToValue <<<m_params.data[0].sizeY, m_params.data[0].sizeX, 0, simStream >>> (size, m_envGrid.Qi, 0.0f, m_params.data[0].sizeZ, 0);
+	if (paramType == PRESSURE) multiGridKernelLauncher(setToDefault, 0, m_GHeight, m_envGrid.pressure, m_defaultPressure); 
+	if (paramType == QV) multiGridKernelLauncher(setToDefault, 0, m_GHeight, m_envGrid.Qv, m_isentropicVapor);
+	if (paramType == QW) multiGridKernelLauncher(setToValue, 0, m_envGrid.Qw, 0.0f, false, false);
+	if (paramType == QC) multiGridKernelLauncher(setToValue, 0, m_envGrid.Qc, 0.0f, false, false);
+	if (paramType == QR) multiGridKernelLauncher(setToValue, 0, m_envGrid.Qr, 0.0f, false, false);
+	if (paramType == QS) multiGridKernelLauncher(setToValue, 0, m_envGrid.Qs, 0.0f, false, false);
+	if (paramType == QI) multiGridKernelLauncher(setToValue, 0, m_envGrid.Qi, 0.0f, false, false);
 
 	if (!m_updatingSimulation)
     {
@@ -1632,36 +1761,36 @@ void environmentGPU::setHostData(envDebugData& outputCPUData, bool setIsentropic
 	// We can just do this due to being async, we are just adding to the queue.
     
     // Set sky values.
-    hipMemcpyAsync(outputCPUData.m_envView.potTemp, m_envGrid.potTemp, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
-	hipMemcpyAsync(outputCPUData.m_envView.Qv, m_envGrid.Qv, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
-	hipMemcpyAsync(outputCPUData.m_envView.Qw, m_envGrid.Qw, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
-	hipMemcpyAsync(outputCPUData.m_envView.Qc, m_envGrid.Qc, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
-	hipMemcpyAsync(outputCPUData.m_envView.Qr, m_envGrid.Qr, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
-	hipMemcpyAsync(outputCPUData.m_envView.Qs, m_envGrid.Qs, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
-	hipMemcpyAsync(outputCPUData.m_envView.Qi, m_envGrid.Qi, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
-	hipMemcpyAsync(outputCPUData.m_envView.velFieldX, m_envGrid.velfieldX, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
-	hipMemcpyAsync(outputCPUData.m_envView.velFieldY, m_envGrid.velfieldY, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
-	hipMemcpyAsync(outputCPUData.m_envView.velFieldZ, m_envGrid.velfieldZ, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    hipMemcpyAsync(outputCPUData.m_envView.potTemp, m_envGrid.potTemp, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+	hipMemcpyAsync(outputCPUData.m_envView.Qv, m_envGrid.Qv, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+	hipMemcpyAsync(outputCPUData.m_envView.Qw, m_envGrid.Qw, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+	hipMemcpyAsync(outputCPUData.m_envView.Qc, m_envGrid.Qc, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+	hipMemcpyAsync(outputCPUData.m_envView.Qr, m_envGrid.Qr, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+	hipMemcpyAsync(outputCPUData.m_envView.Qs, m_envGrid.Qs, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+	hipMemcpyAsync(outputCPUData.m_envView.Qi, m_envGrid.Qi, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+	hipMemcpyAsync(outputCPUData.m_envView.velFieldX, m_envGrid.velfieldX, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+	hipMemcpyAsync(outputCPUData.m_envView.velFieldY, m_envGrid.velfieldY, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+	hipMemcpyAsync(outputCPUData.m_envView.velFieldZ, m_envGrid.velfieldZ, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
 
     // Set pressure
-    hipMemcpyAsync(outputCPUData.m_envView.pressure, m_envGrid.pressure, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    hipMemcpyAsync(outputCPUData.m_envView.pressure, m_envGrid.pressure, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
 
     // Set Ground values
-    hipMemcpyAsync(outputCPUData.m_groundView.T, m_groundGrid.T, m_params.data[0].sizeGround * sizeof(float), hipMemcpyDeviceToHost, simStream);
-    hipMemcpyAsync(outputCPUData.m_groundView.Qrs, m_groundGrid.Qrs, m_params.data[0].sizeGround * sizeof(float), hipMemcpyDeviceToHost, simStream);
-    hipMemcpyAsync(outputCPUData.m_groundView.Qgr, m_groundGrid.Qgr, m_params.data[0].sizeGround * sizeof(float), hipMemcpyDeviceToHost, simStream);
-    hipMemcpyAsync(outputCPUData.m_groundView.Qgs, m_groundGrid.Qgs, m_params.data[0].sizeGround * sizeof(float), hipMemcpyDeviceToHost, simStream);
-    hipMemcpyAsync(outputCPUData.m_groundView.Qgi, m_groundGrid.Qgi, m_params.data[0].sizeGround * sizeof(float), hipMemcpyDeviceToHost, simStream);
-    hipMemcpyAsync(outputCPUData.m_groundView.P, m_groundGrid.P, m_params.data[0].sizeGround * sizeof(float), hipMemcpyDeviceToHost, simStream);
-    hipMemcpyAsync(outputCPUData.m_groundView.t, m_groundGrid.t, m_params.data[0].sizeGround * sizeof(float), hipMemcpyDeviceToHost, simStream);
-    hipMemcpyAsync(outputCPUData.m_groundHeight, m_GHeight, m_params.data[0].sizeGround * sizeof(int), hipMemcpyDeviceToHost, simStream);
+    hipMemcpyAsync(outputCPUData.m_groundView.T, m_groundGrid.T, m_params.table.totalGroundSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    hipMemcpyAsync(outputCPUData.m_groundView.Qrs, m_groundGrid.Qrs, m_params.table.totalGroundSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    hipMemcpyAsync(outputCPUData.m_groundView.Qgr, m_groundGrid.Qgr, m_params.table.totalGroundSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    hipMemcpyAsync(outputCPUData.m_groundView.Qgs, m_groundGrid.Qgs, m_params.table.totalGroundSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    hipMemcpyAsync(outputCPUData.m_groundView.Qgi, m_groundGrid.Qgi, m_params.table.totalGroundSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    hipMemcpyAsync(outputCPUData.m_groundView.P, m_groundGrid.P, m_params.table.totalGroundSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    hipMemcpyAsync(outputCPUData.m_groundView.t, m_groundGrid.t, m_params.table.totalGroundSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    hipMemcpyAsync(outputCPUData.m_groundHeight, m_GHeight, m_params.table.totalGroundSize * sizeof(int), hipMemcpyDeviceToHost, simStream);
 
 
 	if (setIsentropics)
     {
-        hipMemcpyAsync(outputCPUData.m_envTemp, m_isentropicTemp, m_params.data[0].sizeY * sizeof(float), hipMemcpyDeviceToHost, simStream);
-        hipMemcpyAsync(outputCPUData.m_envVapor, m_isentropicVapor, m_params.data[0].sizeY * sizeof(float), hipMemcpyDeviceToHost, simStream); 
-        hipMemcpyAsync(outputCPUData.m_envPressure, m_defaultPressure, m_params.data[0].sizeY * sizeof(float), hipMemcpyDeviceToHost, simStream); 
+        hipMemcpyAsync(outputCPUData.m_envTemp, m_isentropicTemp, m_params.table.totalYSize* sizeof(float), hipMemcpyDeviceToHost, simStream);
+        hipMemcpyAsync(outputCPUData.m_envVapor, m_isentropicVapor, m_params.table.totalYSize* sizeof(float), hipMemcpyDeviceToHost, simStream); 
+        hipMemcpyAsync(outputCPUData.m_envPressure, m_defaultPressure, m_params.table.totalYSize* sizeof(float), hipMemcpyDeviceToHost, simStream); 
     }
 
 
@@ -1706,9 +1835,9 @@ void environmentGPU::retrieveMicroPhysResults(microPhysEnvValuesSingle& singlePa
 
 void environmentGPU::getDebugArrayValues(envDebugData& outputCPUData) 
 {
-    if (m_debugArray0) hipMemcpyAsync(outputCPUData.m_debugArray0, m_debugArray0, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
-    if (m_debugArray1) hipMemcpyAsync(outputCPUData.m_debugArray1, m_debugArray1, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
-    if (m_debugArray2) hipMemcpyAsync(outputCPUData.m_debugArray2, m_debugArray2, m_params.data[0].size * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    if (m_debugArray0) hipMemcpyAsync(outputCPUData.m_debugArray0, m_debugArray0, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    if (m_debugArray1) hipMemcpyAsync(outputCPUData.m_debugArray1, m_debugArray1, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
+    if (m_debugArray2) hipMemcpyAsync(outputCPUData.m_debugArray2, m_debugArray2, m_params.table.totalSize * sizeof(float), hipMemcpyDeviceToHost, simStream);
 }
 
 void environmentGPU::synchronizeSimStream()
@@ -1717,21 +1846,50 @@ void environmentGPU::synchronizeSimStream()
 }
 
 template<typename Kernel, typename ...Args>
-void environmentGPU::testKernelLauncher(Kernel kernel, unsigned int sharedBytes, Args ... arguments)
+void environmentGPU::multiGridKernelLauncher(Kernel kernel, unsigned int countSharedBytes, Args ... arguments)
 {
-	for (int i = 0; i < 1/* m_params.grids*/; i++)
+	for (int i = 0; i < m_params.table.grids; i++)
 	{
-		dim3 gridDim = dim3(m_params.data[i].gridDimX, m_params.data[i].gridDimY, m_params.data[i].gridDimZ);
-		dim3 blockDim = dim3(m_params.data[i].blockDimX, m_params.data[i].blockDimY, m_params.data[i].blockDimZ);
-		kernel <<<gridDim, blockDim, sharedBytes, simStream >>> (m_params.data[i], arguments...);
+		dim3 gridDim = dim3(m_params.dataLaunch[i].gridDimX, m_params.dataLaunch[i].gridDimY, m_params.dataLaunch[i].gridDimZ);
+		dim3 blockDim = dim3(m_params.dataLaunch[i].blockDimX, m_params.dataLaunch[i].blockDimY, m_params.dataLaunch[i].blockDimZ);
+		unsigned int sharedDataSize = countSharedBytes * (blockDim.x + 2) * (blockDim.y + 2) * sizeof(float);
+		kernel <<<gridDim, blockDim, sharedDataSize, simStream >>> (m_params.table, i, arguments...);
 	}
 }
 
 template<typename Kernel, typename ...Args>
-void environmentGPU::testKernelLauncherType1(Kernel kernel, unsigned int sharedBytes, Args ... arguments)
+void environmentGPU::multiGridKernelLauncherGround(Kernel kernel, unsigned int countSharedBytes, Args ... arguments)
 {
-	for (int i = 0; i < 1/* m_params.grids*/; i++)
+	for (int i = 0; i < m_params.table.grids; i++)
 	{
-		kernel << <m_params.data[i].sizeY, m_params.data[i].sizeZ, sharedBytes, simStream >> > (arguments...);
+		dim3 gridDim = dim3(m_params.dataLaunchGround[i].gridDimX, m_params.dataLaunchGround[i].gridDimY, m_params.dataLaunchGround[i].gridDimZ);
+		dim3 blockDim = dim3(m_params.dataLaunchGround[i].blockDimX, m_params.dataLaunchGround[i].blockDimY, m_params.dataLaunchGround[i].blockDimZ);
+		unsigned int sharedDataSize = countSharedBytes * (blockDim.x + 2) * (blockDim.z + 2) * sizeof(float);
+		kernel <<<gridDim, blockDim, sharedDataSize, simStream >>> (m_params.table, i, arguments...);
+	}
+}
+
+template<typename Kernel, typename ...Args>
+void environmentGPU::multiGridKernelLauncherY(Kernel kernel, unsigned int sharedBytes, Args ... arguments)
+{
+	for (int i = 0; i < m_params.table.grids; i++)
+	{
+		// For y, we just check if our y axis of this grid is larger than our max blockDim, if it is, add more blocks
+		dim3 blockDim = dim3(1, 256, 1);
+		int blocksNeeded = int(std::ceilf(float(m_params.table.grid[i].sizeY) / float(blockDim.y)));
+		dim3 gridDim = dim3(1, blocksNeeded, 1);
+		kernel <<<gridDim, blockDim, sharedBytes, simStream >>> (m_params.table, i, arguments...);
+	}
+}
+
+template<typename Kernel, typename ...Args>
+void environmentGPU::multiGridKernelLauncherNoHalo(Kernel kernel, unsigned int countSharedBytes, Args ... arguments)
+{
+	for (int i = 0; i < m_params.table.grids; i++)
+	{
+		dim3 gridDim = dim3(m_params.dataLaunch[i].gridDimX, m_params.dataLaunch[i].gridDimY, m_params.dataLaunch[i].gridDimZ);
+		dim3 blockDim = dim3(m_params.dataLaunch[i].blockDimX, m_params.dataLaunch[i].blockDimY, m_params.dataLaunch[i].blockDimZ);
+		unsigned int sharedDataSize = countSharedBytes * blockDim.x * blockDim.y * sizeof(float);
+		kernel << <gridDim, blockDim, sharedDataSize, simStream >> > (m_params.table, i, arguments...);
 	}
 }

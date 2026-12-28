@@ -65,8 +65,9 @@ void cloudHub::updateMain(bool onlyView)
     // Simulate
     if (!onlyView) m_simulationHubObj->updateSimulation(dt);
 
+    // TODO: disabled renderer for now
     // Update render data
-    copySimulateDataToRenderData();
+    //copySimulateDataToRenderData();
 
     // Render
     m_cloudRenderObj->render(dt);
